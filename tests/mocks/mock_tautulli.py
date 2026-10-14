@@ -22,6 +22,11 @@ for i in range(1, 401):
         # the server describing the disk truthfully, like a healthy install.
         "file_size": 1024 + i,
         "file": f"/{folder}/Test Movie {i}/Test Movie {i}.mkv",
+        # Picture quality as get_library_media_info reports it, cycled by
+        # index (no random draw, so the seeded fields above keep their values).
+        "video_resolution": ("720", "1080", "4k")[i % 3],
+        "video_codec": ("h264", "hevc")[i % 2],
+        "bitrate": (3000, 8000, 20000)[i % 3],
     })
 
 # Watch history, which is where the distinct-viewer count comes from. Each

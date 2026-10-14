@@ -225,6 +225,7 @@ PY
       MR_BASE_URL="http://127.0.0.1:$PORT" run e2e_explorer_type_filter node tests/e2e/e2e_explorer_type_filter.mjs
       MR_BASE_URL="http://127.0.0.1:$PORT" run e2e_eligible_first node tests/e2e/e2e_eligible_first.mjs
       MR_BASE_URL="http://127.0.0.1:$PORT" run e2e_filter_score_sections node tests/e2e/e2e_filter_score_sections.mjs
+      MR_BASE_URL="http://127.0.0.1:$PORT" run e2e_quality_bias node tests/e2e/e2e_quality_bias.mjs
       MR_BASE_URL="http://127.0.0.1:$PORT" run e2e_reduced_effects node tests/e2e/e2e_reduced_effects.mjs
       MR_BASE_URL="http://127.0.0.1:$PORT" run e2e_nothing_eligible node tests/e2e/e2e_nothing_eligible.mjs
       MR_BASE_URL="http://127.0.0.1:$PORT" run e2e_slider_scroll_guard node tests/e2e/e2e_slider_scroll_guard.mjs

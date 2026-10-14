@@ -304,7 +304,10 @@ higher means keep, lowest deletes first. The score blends:
 The dial starts even. Little play history: lean on IMDb. Plenty: lean on watch
 history. **File size optimization** (on by default) breaks near-ties by deleting
 bigger files first, so you lose the fewest titles, and picks the lower-quality
-copy of a duplicated movie.
+copy of a duplicated movie. **Quality bias** (off by default) leans that choice
+toward the lowest-quality files instead — resolution first, then bitrate allowing
+for the codec — even when that costs more titles. It only reorders titles whose
+scores already tie.
 
 ### Eligibility Filters
 

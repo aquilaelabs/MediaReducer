@@ -12,6 +12,11 @@ doing in favour of the SMALLEST that covers.
 The grid is built to separate the two rules: every case has a group whose
 members differ in both size and score, so a pick by score and a pick by size
 name different movies.
+
+The Quality bias cases add picture quality and a bias, and are built so the
+fewest-titles pick and the lowest-quality pick name different movies: codec
+efficiency, unknown quality sitting mid-rank, and a blend that leaves the
+fewest-titles pick in place all have a case where getting them wrong shows.
 """
 import json
 import sys
@@ -23,8 +28,9 @@ import engine  # noqa: E402
 GB = 1024 ** 3
 
 
-def member(title, size_gb, score):
-    return {"title": title, "file_size": int(size_gb * GB), "retention_score": score}
+def member(title, size_gb, score, res=None, kbps=0, codec=None):
+    return {"title": title, "file_size": int(size_gb * GB), "retention_score": score,
+            "resolution": res, "bitrate": kbps, "video_codec": codec}
 
 
 GROUPS = [
@@ -63,15 +69,57 @@ GROUPS = [
     ("single member", [member("Only", 7, 10.0)], 3),
 ]
 
+# (name, group, remaining GB, bias)
+BIASED = [
+    # The ask: one big file would cover it, but small low-quality ones go first.
+    ("full bias: low-quality small file before the big cover",
+     [member("Big 4K", 40, 10.0, "2160", 40000, "hevc"),
+      member("Small 720p", 3, 10.5, "720", 2500, "h264"),
+      member("Small 1080p", 4, 11.0, "1080", 8000, "h264")], 10, 100),
+    ("no bias: the same group takes the big cover",
+     [member("Big 4K", 40, 10.0, "2160", 40000, "hevc"),
+      member("Small 720p", 3, 10.5, "720", 2500, "h264"),
+      member("Small 1080p", 4, 11.0, "1080", 8000, "h264")], 10, 0),
+    # Codec: an HEVC file at 6 Mbps outranks an H.264 one at 8 Mbps.
+    ("codec efficiency: the H.264 file is the lower quality",
+     [member("HEVC 1080p", 5, 10.0, "1080", 6000, "hevc"),
+      member("H264 1080p", 6, 10.2, "1080", 8000, "h264")], 20, 100),
+    # Resolution decides before bitrate.
+    ("resolution first: 1080p at a high bitrate still goes before 4K",
+     [member("4K lean", 12, 10.0, "2160", 15000, "h264"),
+      member("1080p fat", 14, 10.1, "1080", 30000, "h264")], 30, 100),
+    # Unknown quality sits mid-rank, between a known low and a known high.
+    ("unknown quality is neither first nor last",
+     [member("Unknown", 9, 10.0),
+      member("Good", 8, 10.1, "2160", 50000, "hevc"),
+      member("Poor", 7, 10.2, "480", 1500, "mpeg2video")], 50, 100),
+    # A half bias in a two-member group ties the blend: fewest titles keeps it.
+    ("half bias on two members: the blend ties and fewest titles wins",
+     [member("Cover", 20, 10.0, "2160", 40000, "h264"),
+      member("Low", 3, 10.1, "720", 2000, "h264")], 10, 50),
+    ("bias 60 on two members: lowest quality wins",
+     [member("Cover", 20, 10.0, "2160", 40000, "h264"),
+      member("Low", 3, 10.1, "720", 2000, "h264")], 10, 60),
+    # Every quality equal: nothing to lean on, fewest titles stands.
+    ("all the same quality: the bias changes nothing",
+     [member("A", 20, 10.0, "1080", 8000, "h264"),
+      member("B", 4, 10.1, "1080", 8000, "h264")], 10, 100),
+    ("resolution spelled 4k and 720p",
+     [member("Alias 4K", 6, 10.0, "4k", 20000, None),
+      member("Alias 720", 5, 10.1, "720p", 20000, None)], 20, 100),
+]
+
 CASES = []
-for name, group, remaining_gb in GROUPS:
+for name, group, remaining_gb, bias in [(n, g, r, 0) for n, g, r in GROUPS] + BIASED:
     picked = engine._pop_from_tie_group(
-        [dict(m) for m in group], int(remaining_gb * GB), quiet=True)
+        [dict(m) for m in group], int(remaining_gb * GB), quiet=True, bias=bias)
     CASES.append({
         "name": name,
         "group": [{"title": m["title"], "sizeGb": m["file_size"] / GB,
-                   "retention": m["retention_score"]} for m in group],
+                   "retention": m["retention_score"], "resolution": m["resolution"],
+                   "bitrate": m["bitrate"], "videoCodec": m["video_codec"]} for m in group],
         "remainingGb": remaining_gb,
+        "bias": bias,
         "picked": picked["title"],
     })
 

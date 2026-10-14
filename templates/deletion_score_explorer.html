@@ -114,6 +114,20 @@
             <div id="c-tie-error" class="field-error">Must be 0.5–25 points — uncheck to turn off.</div>
             <div class="filter-score-help">Scores this close count as tied, and the bigger file goes first, so a target costs fewer titles.</div>
           </div>
+
+          <div class="filter-score-card" id="qbias-card">
+            <label class="input-label" for="c-qbias">Quality bias</label>
+            <div class="score-balance-labels">
+              <span>Fewest titles</span>
+              <span>Lowest quality</span>
+            </div>
+            <div class="score-balance-track score-balance-track--plain">
+              <input type="range" class="form-range" id="c-qbias" min="0" max="100" step="10" value="0"
+                     oninput="onExpFilterInput()" aria-describedby="qbias-help">
+            </div>
+            <div class="filter-score-help" id="qbias-help">Among tied scores, lean toward deleting the lowest-quality files first — resolution, then bitrate for the codec — even if that takes more titles.</div>
+            <div class="filter-score-help connection-unlock-note" id="qbias-unlock-note" hidden>Turn on File size optimization to unlock this.</div>
+          </div>
         </div>
       </div>
     </div>

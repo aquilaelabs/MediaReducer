@@ -716,6 +716,7 @@ def _normalize_retention_scoring(cfg: dict) -> None:
         cfg["SCORE_BALANCE"] = 50
     cfg["MAX_IMDB_RATING"] = _clamp_max_imdb_rating(cfg.get("MAX_IMDB_RATING"))
     cfg["NEAR_TIE_PTS"] = _clamp_near_tie_pts(cfg.get("NEAR_TIE_PTS", 2))
+    cfg["QUALITY_BIAS"] = _clamp_quality_bias(cfg.get("QUALITY_BIAS", 0))
     cfg["MAX_STALENESS_MONTHS"] = _clamp_staleness_months(cfg.get("MAX_STALENESS_MONTHS", 36))
 
 
@@ -748,6 +749,15 @@ def _clamp_near_tie_pts(value):
         return round(max(0.5, min(25.0, float(value))), 1)
     except (TypeError, ValueError):
         return None
+
+
+def _clamp_quality_bias(value):
+    """Quality bias, 0–100 in whole steps: how far the pick inside the near-tie
+    group leans from fewest titles toward lowest quality. Default 0 (off)."""
+    try:
+        return int(max(0, min(100, round(float(value)))))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _clamp_staleness_months(value):
@@ -3079,7 +3089,7 @@ def run_reconcile(*, refetch: bool, trigger: str) -> None:
 # nothing. test_settings_take_effect_on_save pins both halves.
 _RECONCILE_PURE_KEYS = (
     "SCORE_BALANCE", "GRACE_PERIOD_DAYS", "MAX_IMDB_RATING", "NEAR_TIE_PTS",
-    "MAX_STALENESS_MONTHS", "SKIP_UNPLAYED_MOVIES", "MOVIE_CLEANUP_ENABLED",
+    "QUALITY_BIAS", "MAX_STALENESS_MONTHS", "SKIP_UNPLAYED_MOVIES", "MOVIE_CLEANUP_ENABLED",
     "HEADROOM_GB", "REDLINE_GB", "REDLINE_ONLY_MODE", "MAX_LIBRARY_GB",
 )
 _RECONCILE_REFETCH_KEYS = (
@@ -9645,8 +9655,8 @@ def _normalized_monitor_dirs(cfg: dict) -> list[str]:
 _PLAN_CONFIG_KEYS = (
     "HEADROOM_GB", "REDLINE_GB", "REDLINE_ONLY_MODE", "MAX_LIBRARY_GB",
     "GRACE_PERIOD_DAYS", "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES",
-    "MAX_IMDB_RATING", "SCORE_BALANCE", "NEAR_TIE_PTS", "MAX_STALENESS_MONTHS",
-    "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED", "_SCORING_CURVES",
+    "MAX_IMDB_RATING", "SCORE_BALANCE", "NEAR_TIE_PTS", "QUALITY_BIAS",
+    "MAX_STALENESS_MONTHS", "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED", "_SCORING_CURVES",
 )
 
 
@@ -10251,6 +10261,7 @@ def _score_page_config(cfg: dict) -> dict:
         "GRACE_PERIOD_DAYS": cfg.get("GRACE_PERIOD_DAYS", 0),
         "PROTECT_JELLYFIN_FAVORITES": bool(cfg.get("PROTECT_JELLYFIN_FAVORITES")),
         "NEAR_TIE_PTS": cfg.get("NEAR_TIE_PTS", 2),
+        "QUALITY_BIAS": cfg.get("QUALITY_BIAS", 0),
         "MAX_STALENESS_MONTHS": cfg.get("MAX_STALENESS_MONTHS", 36),
         "USE_JELLYFIN": bool(cfg.get("USE_JELLYFIN")),
         # Last entered values of the optional fields, kept while disabled so the
@@ -10850,6 +10861,7 @@ def api_save_score_config():
             "GRACE_PERIOD_DAYS": "Minimum age (grace period)",
             "MAX_IMDB_RATING": "Maximum IMDb rating",
             "NEAR_TIE_PTS": "The file-size-optimization window",
+            "QUALITY_BIAS": "The quality bias",
             "MAX_STALENESS_MONTHS": "Max staleness",
             "TV_SERIES_WATCH_BUMP": "The all-season watch boost",
             "TV_WATCH_WEIGHT": "The TV watch weight",
@@ -10904,6 +10916,10 @@ def api_save_score_config():
                 if tie_val < 0.5:
                     raise ValueError("The file-size-optimization window must be at least 0.5 points — uncheck it instead.")
             updates["NEAR_TIE_PTS"] = _clamp_near_tie_pts(raw_tie)
+
+        if "QUALITY_BIAS" in payload:
+            bias_val = _float_field("QUALITY_BIAS", 0, 100)
+            updates["QUALITY_BIAS"] = int(round(bias_val))
 
         if "TV_SERIES_WATCH_BUMP" in payload:
             bump_val = _float_field("TV_SERIES_WATCH_BUMP", 0, 25)
@@ -11178,7 +11194,7 @@ def _carry_forward_omitted_fields(cfg: dict, saved_cfg: dict) -> list:
     # quietly reverting someone's setting.
     _score_fields = ("GRACE_PERIOD_DAYS", "MAX_IMDB_RATING", "SCORE_BALANCE",
                      "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES",
-                     "NEAR_TIE_PTS", "MAX_STALENESS_MONTHS",
+                     "NEAR_TIE_PTS", "QUALITY_BIAS", "MAX_STALENESS_MONTHS",
                      "MOVIE_CLEANUP_ENABLED", "TV_CLEANUP_ENABLED",
                      "TV_SEASON_ELIGIBILITY", "TV_MAX_SEASON_EPISODES",
                      "TV_WATCH_WEIGHT", "TV_SERIES_WATCH_BUMP",

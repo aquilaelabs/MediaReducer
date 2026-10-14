@@ -10,6 +10,7 @@ function _applyExplorerFieldDeps(){
   const el=id=>document.getElementById(id);
   if(el('c-cutoff'))el('c-cutoff').disabled=!el('c-cutoff-on')?.checked;
   if(el('c-tie'))el('c-tie').disabled=!el('c-tie-on')?.checked;
+  _syncQualityBiasLock();
   if(el('c-jf-fav'))el('c-jf-fav').disabled=!expJfConnected;
 }
 // Same helper, same ordering as the Configuration page's sections: release,
@@ -38,6 +39,17 @@ window.prOnStatusPoll=function(d){
     if(was&&!expRunActive&&typeof loadPool==='function')loadPool();
   }
 };
+// Quality bias only reorders the tied group File size optimization forms, so
+// with that off it has nothing to act on: ghosted, with the fix spelled out.
+// The run lock is laid over the top afterwards by the caller.
+function _syncQualityBiasLock(){
+  const tieOn=!!document.getElementById('c-tie-on')?.checked;
+  const inp=document.getElementById('c-qbias');
+  if(inp)inp.disabled=!tieOn||expRunActive;
+  document.getElementById('qbias-card')?.classList.toggle('connection-ghost',!tieOn);
+  const note=document.getElementById('qbias-unlock-note');
+  if(note)note.hidden=tieOn;
+}
 const clamp=(x,a,b)=>Math.min(b,Math.max(a,x));
 function voteFromSlider(){
   const lv=Number(document.getElementById('s-vot').value);
@@ -58,7 +70,8 @@ function num(id,fallback){
 // (the per-type cleanup scope; absent = on, the shipped behavior), BAL (score
 // balance), CUTOFF (max IMDb rating or null), UNPLAYED (skip unplayed),
 // GRACE (grace period days), JF_FAV (protect Jellyfin favorites), TIE
-// (near-tie window width in points, or null = file size optimization off).
+// (near-tie window width in points, or null = file size optimization off),
+// QBIAS (0–100 lean inside the tied group toward the lowest-quality file).
 // All of them preview live; Save persists them all.
 function canonCfg(c){
   c=c||{};
@@ -84,6 +97,7 @@ function canonCfg(c){
     GRACE:Math.max(0,Math.round(Number(c.GRACE)||0)),
     JF_FAV:!!c.JF_FAV,
     TIE:tie,
+    QBIAS:clamp(Math.round(Number(c.QBIAS ?? 0)||0),0,100),
     STALE:clamp(Math.round(Number(c.STALE ?? 36)||36),1,120),
     TVBUMP:clamp(Math.round((Number(c.TVBUMP ?? 10)||0)*10)/10,0,25),
     TVWEIGHT:clamp(Math.round(Number(c.TVWEIGHT ?? 100)||100),100,200),
@@ -104,6 +118,7 @@ function readCfg(){
     GRACE:num('c-grace',0),
     JF_FAV:jfEl?jfEl.checked:!!(savedCfg&&savedCfg.JF_FAV),
     TIE:tieOn?num('c-tie',2):null,
+    QBIAS:num('c-qbias',0),
     STALE:num('c-stale',36),
     TVBUMP:num('c-tv-bump',10),
     TVWEIGHT:num('c-tv-weight',100),
@@ -121,6 +136,7 @@ function cfgFromServer(cfg){
     GRACE:cfg.GRACE_PERIOD_DAYS,
     JF_FAV:cfg.PROTECT_JELLYFIN_FAVORITES,
     TIE:cfg.NEAR_TIE_PTS===undefined?2:cfg.NEAR_TIE_PTS,
+    QBIAS:cfg.QUALITY_BIAS ?? 0,
     STALE:cfg.MAX_STALENESS_MONTHS===undefined?36:cfg.MAX_STALENESS_MONTHS,
     TVBUMP:cfg.TV_SERIES_WATCH_BUMP===undefined?10:cfg.TV_SERIES_WATCH_BUMP,
     TVWEIGHT:cfg.TV_WATCH_WEIGHT===undefined?100:cfg.TV_WATCH_WEIGHT,
@@ -139,6 +155,7 @@ function cfgPayload(c){
     GRACE_PERIOD_DAYS:c.GRACE,
     PROTECT_JELLYFIN_FAVORITES:c.JF_FAV,
     NEAR_TIE_PTS:c.TIE,
+    QUALITY_BIAS:c.QBIAS,
     MAX_STALENESS_MONTHS:c.STALE,
     TV_SERIES_WATCH_BUMP:c.TVBUMP,
     TV_WATCH_WEIGHT:c.TVWEIGHT,
@@ -150,7 +167,7 @@ function cfgEq(a,b){
   a=canonCfg(a);b=canonCfg(b);
   return a.MOVIES_ON===b.MOVIES_ON&&a.TV_ON===b.TV_ON
     &&a.BAL===b.BAL&&a.CUTOFF===b.CUTOFF&&a.UNPLAYED===b.UNPLAYED
-    &&a.GRACE===b.GRACE&&a.JF_FAV===b.JF_FAV&&a.TIE===b.TIE&&a.STALE===b.STALE
+    &&a.GRACE===b.GRACE&&a.JF_FAV===b.JF_FAV&&a.TIE===b.TIE&&a.QBIAS===b.QBIAS&&a.STALE===b.STALE
     &&a.TVBUMP===b.TVBUMP&&a.TVWEIGHT===b.TVWEIGHT&&a.TVELIG===b.TVELIG
     &&a.TVEPCAP===b.TVEPCAP;
 }
@@ -170,6 +187,8 @@ function setFormFromCfg(c){
   set('c-jf-fav',el=>el.checked=c.JF_FAV);
   set('c-tie-on',el=>el.checked=c.TIE!=null);
   set('c-tie',el=>{if(c.TIE!=null)el.value=c.TIE;else if(expLastTie!=null)el.value=expLastTie;el.disabled=c.TIE==null||expRunActive;});
+  set('c-qbias',el=>el.value=c.QBIAS);
+  _syncQualityBiasLock();
   set('c-stale',el=>el.value=c.STALE);
   set('c-tv-bump',el=>el.value=c.TVBUMP);
   set('c-tv-weight',el=>el.value=c.TVWEIGHT);
@@ -244,6 +263,7 @@ function onExpTieToggle(){
   const on=!!document.getElementById('c-tie-on')?.checked;
   const inp=document.getElementById('c-tie');
   if(inp)inp.disabled=!on;
+  _syncQualityBiasLock();
   onExpFilterInput();
 }
 function onExpBalanceInput(){
@@ -615,23 +635,62 @@ function keyLess(a,b){
 // lowest IMDb rating, oldest added) already live. Sorting by title here
 // ordered them alphabetically, naming a movie that was not the one at the top
 // of the queue.
-function pickFromTieGroup(group,remainingGb){
-  let bestI=-1,best=null;
-  for(let i=0;i<group.length;i++){
-    const c=group[i];
-    if((c.sizeGb||0)>=remainingGb){
-      const key=[c.sizeGb||0,c.retention];
-      if(!best||keyLess(key,best)){best=key;bestI=i;}
-    }
+//
+// The Quality bias (engine: _tie_group_order) blends each member's place in
+// that fewest-titles order with its quality rank, lowest quality first;
+// unknown quality sits mid-rank. CODEC_EFFICIENCY and resolutionHeight mirror
+// _CODEC_EFFICIENCY and _resolution_height.
+const CODEC_EFFICIENCY={
+  h264:1.0,avc:1.0,avc1:1.0,x264:1.0,
+  hevc:1.6,h265:1.6,x265:1.6,hev1:1.6,hvc1:1.6,
+  av1:1.8,av01:1.8,
+  vp9:1.5,vp8:0.9,
+  vc1:0.9,wmv3:0.8,
+  mpeg4:0.7,xvid:0.7,divx:0.7,
+  mpeg2video:0.5,mpeg2:0.5,mpeg1video:0.4,
+};
+function resolutionHeight(v){
+  const s=String(v??'').trim().toLowerCase().replace(/[pi]+$/,'');
+  if(!s)return 0;
+  const aliases={'4k':2160,'8k':4320,uhd:2160,hd:720,sd:480};
+  if(s in aliases)return aliases[s];
+  const n=Math.trunc(Number(s));
+  return Number.isFinite(n)&&n>0?n:0;
+}
+function qualityKey(c){
+  const h=resolutionHeight(c.resolution), kbps=Math.trunc(Number(c.bitrate)||0);
+  if(!h&&!kbps)return null;
+  const eff=CODEC_EFFICIENCY[String(c.videoCodec||'').trim().toLowerCase()]??1.0;
+  return [h,kbps*eff];
+}
+function tieGroupOrder(group,remainingGb,bias){
+  const sizeKey=i=>{
+    const c=group[i], s=c.sizeGb||0;
+    return s>=remainingGb?[0,s,c.retention]:[1,-s,c.retention];
+  };
+  // Stable: equal keys keep plan order, which is where the tiebreaks live.
+  const order=group.map((_,i)=>i).sort((a,b)=>keyLess(sizeKey(a),sizeKey(b))?-1:(keyLess(sizeKey(b),sizeKey(a))?1:0));
+  const w=clamp(Number(bias)||0,0,100)/100;
+  if(w<=0||order.length<2)return order;
+  const n=order.length;
+  const sizeRank=new Map(order.map((i,pos)=>[i,pos/(n-1)]));
+  const keys=new Map(order.map(i=>[i,qualityKey(group[i])]));
+  const levels=[];
+  for(const k of keys.values()){
+    if(k&&!levels.some(l=>l[0]===k[0]&&l[1]===k[1]))levels.push(k);
   }
-  if(bestI<0){
-    for(let i=0;i<group.length;i++){
-      const c=group[i];
-      const key=[-(c.sizeGb||0),c.retention];
-      if(!best||keyLess(key,best)){best=key;bestI=i;}
-    }
-  }
-  return group.splice(bestI,1)[0];
+  levels.sort((a,b)=>keyLess(a,b)?-1:(keyLess(b,a)?1:0));
+  const qRank=i=>{
+    const k=keys.get(i);
+    if(!k||levels.length<2)return 0.5;
+    return levels.findIndex(l=>l[0]===k[0]&&l[1]===k[1])/(levels.length-1);
+  };
+  const blend=new Map(order.map(i=>[i,[(1-w)*sizeRank.get(i)+w*qRank(i),sizeRank.get(i)]]));
+  return order.slice().sort((a,b)=>keyLess(blend.get(a),blend.get(b))?-1:(keyLess(blend.get(b),blend.get(a))?1:0));
+}
+function pickFromTieGroup(group,remainingGb,bias){
+  const i=tieGroupOrder(group,remainingGb,bias??gcfg().QBIAS)[0];
+  return group.splice(i,1)[0];
 }
 // Engine's _pop_next_deletion: strict score order until the movies near-tied
 // with the head hold more space than what is left to free — only some of that
@@ -1066,6 +1125,10 @@ async function loadPool(){
         lastPlayedDays:(m.last_played>0)?Math.max(0,(now-m.last_played)/86400):null,
         addedDays:(m.added_at>0)?Math.max(0,(now-m.added_at)/86400):null,
         sizeGb:+(m.size_gb||0),
+        // Picture quality for the Quality bias pick; seasons carry none.
+        resolution:m.resolution||null,
+        bitrate:m.bitrate||0,
+        videoCodec:m.video_codec||null,
         protected:!!m.protected,
         favorite:!!m.favorite,
         // Anything not explicitly 'tv' is a movie, matching the store's default.

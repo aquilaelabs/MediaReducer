@@ -46,6 +46,7 @@ _NUM = {
     "SCORE_BALANCE":            (0,      100,  False, False, "must be a number from 0 to 100"),
     "MAX_IMDB_RATING":          (0,      10,   False, True,  "must be a number from 0 to 10, or null"),
     "NEAR_TIE_PTS":             (0.5,    25,   False, True,  "must be a number from 0.5 to 25 points, or null"),
+    "QUALITY_BIAS":             (0,      100,  True,  False, "must be a whole number from 0 to 100"),
     "TV_SERIES_WATCH_BUMP":     (0,      25,   False, False, "must be a number of points from 0 to 25"),
     "TV_WATCH_WEIGHT":          (100,    200,  False, False, "must be a percentage from 100 to 200"),
     # 0 is the off switch: no season is ever too big. The GUI writes it, so
