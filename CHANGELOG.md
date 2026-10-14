@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Filtering & Scoring has a Quality bias setting: where scores tie at the space target, it can delete the lowest-quality files first (resolution, then bitrate for the codec) instead of one big file, even if more titles go. Off by default (bd3136b)
+
 ### Changed
 
 - MediaReducer has moved to github.com/aquilaelabs/MediaReducer, and its image to ghcr.io/aquilaelabs/mediareducer. The old ghcr.io/stencil-projects path no longer serves updates: change an Unraid container's Repository field to ghcr.io/aquilaelabs/mediareducer:latest to keep receiving them (1bd6db8)
