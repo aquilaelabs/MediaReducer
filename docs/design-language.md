@@ -112,7 +112,7 @@ A geometric sans-serif such as Inter or Manrope, set as Inter, vendored in stati
 
 As the rule `radii` says:
 
-Corners are generous and step down with the size of the thing: 16px on cards and on the accordion as a whole (its sections inside are square, divided by hairlines), 14px on popups, 12px on sub-panels inside a card, 10px on buttons, fields, dropdowns and pills, 8px on toasts, small chips and phone pills. Tracks, progress bars, switches and dots are fully round. Known drift, in the tracker as B32: Filtering & Scoring's own stylesheet sets its cards to 12px, and sub-panels are 8px on Configuration and a mix of 8px and 12px on Filtering & Scoring.
+Corners are generous and step down with the size of the thing: 16px on cards and on the accordion as a whole (its sections inside are square, divided by hairlines), 14px on popups, 12px on sub-panels inside a card, 10px on buttons, fields, dropdowns and pills, 8px on toasts, small chips and phone pills. Tracks, progress bars, switches and dots are fully round. Known drift, in the tracker as B11: Filtering & Scoring's own stylesheet sets its cards to 12px (14px under 760px), and sub-panels are 8px and 12px on Configuration and 8px, 10px and 12px on Filtering & Scoring.
 
 ## Space
 
@@ -134,7 +134,7 @@ Each is one rule of the design, by name; a session is handed one on the turn it 
 
 Applies to: static/css, templates, static/js; colour, color, theme
 
-Colour comes only from the tokens in static/css/base.css: :root is the dark theme (the default) and :root[data-theme="light"] the light one, so the toggle re-skins the whole app from one place. No hex in page CSS, templates or scripts. A colour only one page needs is still a token, declared once at the top of that page's stylesheet for both themes, as Filtering & Scoring's chart pair is.
+Colour comes only from the tokens in static/css/base.css: :root is the dark theme (the default) and :root[data-theme="light"] the light one, so the toggle re-skins the whole app from one place. No hex in page CSS, templates or scripts. A colour only one page needs is still a token, declared once at the top of that page's stylesheet for both themes, as Filtering & Scoring's chart pair is. Known drift, in the tracker as B5: a few literals remain in dashboard.css and config.css, and the theme-color meta tags in base.html.
 
 ### bootstrap-mapped
 
@@ -152,13 +152,13 @@ CSS lives in static/css: base.css for everything shared and one file per page (d
 
 Applies to: templates, app.py; asset_url, cache
 
-Static files are linked through asset_url, whose content stamp makes a changed file a new URL, so they are cached for good and never refetched unchanged.
+The app's own static files (stylesheets, scripts, icons) are linked through asset_url, whose content hash makes a changed file a new URL; the vendored Bootstrap and Inter carry their version in the filename instead. Both are served immutable for a year, so an unchanged file is never refetched.
 
 ### glass
 
 Applies to: static/css, templates; glass, blur, background
 
-The material is frosted glass: translucent surfaces (surface-1 cards, surface-2 headers and fields) over a fixed page wash of three soft glows, steel blue top left, clay top right and sage bottom right, with a 16px backdrop blur. The glows are painted on a viewport-fixed layer so every page shows them the same.
+The material is frosted glass: translucent surfaces (surface-1 cards, surface-2 headers and fields) over a fixed page wash of three soft glows, steel blue top left, clay top right and sage bottom right, painted on a viewport-fixed layer so every page shows them the same. The 16px backdrop blur sits where content passes underneath: the sticky header and title bar, the accordion and the buttons. Cards themselves are not blurred.
 
 ### raised-and-sunk
 
@@ -170,13 +170,13 @@ Buttons are raised: a sheen, a light top edge and a shadow that lifts on hover a
 
 Applies to: static/css, templates; hover, pressed
 
-A button's hover fill is the exact midpoint between its resting fill and its pressed fill, and the pressed fill is its own border colour a shade darker, kept slightly translucent so the glass still shows.
+A button's hover fill is the exact midpoint between its resting fill and its pressed fill. The pressed fill is the family's own colour a shade darker (accent and warning darken their border colour, neutral its muted text; danger keeps its own red), held at 86% so the glass still shows.
 
 ### radii
 
 Applies to: static/css, templates; radius, corner, rounded
 
-Corners are generous and step down with the size of the thing: 16px on cards and on the accordion as a whole (its sections inside are square, divided by hairlines), 14px on popups, 12px on sub-panels inside a card, 10px on buttons, fields, dropdowns and pills, 8px on toasts, small chips and phone pills. Tracks, progress bars, switches and dots are fully round. Known drift, in the tracker as B32: Filtering & Scoring's own stylesheet sets its cards to 12px, and sub-panels are 8px on Configuration and a mix of 8px and 12px on Filtering & Scoring.
+Corners are generous and step down with the size of the thing: 16px on cards and on the accordion as a whole (its sections inside are square, divided by hairlines), 14px on popups, 12px on sub-panels inside a card, 10px on buttons, fields, dropdowns and pills, 8px on toasts, small chips and phone pills. Tracks, progress bars, switches and dots are fully round. Known drift, in the tracker as B11: Filtering & Scoring's own stylesheet sets its cards to 12px (14px under 760px), and sub-panels are 8px and 12px on Configuration and 8px, 10px and 12px on Filtering & Scoring.
 
 ### spacing
 
@@ -188,19 +188,19 @@ Spacing is roomy around boxes and tight inside them. The page column has 28px ab
 
 Applies to: static/css, static/js, templates; red, danger, warning, success
 
-Colour says what an action does. Red is only for the action that deletes (Cleanup, a running Cleanup, Reset, Force stop) and for errors. Clay is for warnings and Debug Cleanup. Steel blue is for every run that takes nothing away (Simulate, a summary). Sage is for done and success.
+Colour says what an action does. Red is for what deletes or stops (Cleanup, a running Cleanup, Automatic Cleanup, Stop, Force stop, Reset MediaReducer, resetting invalid values, the Stopped and Failed pills) and for errors. Clay is for warnings and Debug Cleanup. Steel blue marks a run in progress that deletes nothing, and tints the success toast. Sage is for Done. Simulate's button is neutral, like other actions that change nothing.
 
 ### state-pill
 
 Applies to: static/css, static/js, templates; pill, badge, status
 
-Status is one component: the state pill (.pr-pill--state with is-accent, is-neutral, is-warning or is-danger), 32px tall with a dot and a short label, such as the run badge in the header and the run panel's Running, Done, Done · errors, Stopped and Failed.
+Status is one component: the state pill (.pr-pill--state with is-accent, is-neutral, is-warning or is-danger, and is-done in sage on the run panel), 32px tall (24px on phones) with a dot and a short label, such as the run badge in the header and the run panel's Idle, Running, Cleaning, Debugging, Done, Done · errors, Stopped and Failed.
 
 ### contrast
 
 Applies to: static/css, templates; contrast
 
-Text on a card reads at 4.5:1 or better in both themes. That is why success text is a darker sage than the success fill, and why the light theme darkens the text on a hover fill.
+Text on a card reads at 4.5:1 or better in both themes. That is why success text is its own sage shade, lighter than the success fill in the dark theme and darker in the light, and why the light theme darkens the text on a hover fill.
 
 ### type-scale
 
@@ -212,13 +212,13 @@ Type is Inter. Every size under 1rem comes from the scale --fs-3xs .6rem, --fs-2
 
 Applies to: static/css, templates; font weight, bold
 
-Weights: 400 for prose, 500 for labels, 600 for headings, card titles and buttons, 700 for the figures on the dashboard.
+Weights: 400 for prose, 500 for labels, 600 for headings, card titles and buttons, 700 for figures and marks that must hold at a glance (the dashboard figures, the brand name, Stop, the step numbers). The two heavier weights are one-offs: 750 on the Dashboard card figures' titles and 800 on a section header's issue mark.
 
 ### mono-data
 
 Applies to: static/css, templates; monospace, log
 
-Data is monospace (ui-monospace, Cascadia Code, Fira Code, Consolas): the log terminal, file paths, and code. The log uses term-bg and term-text, one line box (--log-line 1.25rem).
+Data is monospace (--font-mono: ui-monospace, Cascadia Code, Fira Code, Consolas): the log terminal, file paths, and code. The log uses term-bg and term-text, one line box (--log-line 1.25rem). Known drift, in the tracker as B12: Deletion History's paths and the folder browser's path use their own monospace stacks.
 
 ### motion
 
@@ -242,7 +242,7 @@ No motion under prefers-reduced-motion, or with the Reduce visual effects settin
 
 Applies to: templates/base.html, static/css/base.css, static/js/base.js; header, nav, tab
 
-Every page shares one header: the name MediaReducer over MEDIA LIBRARY MANAGER, three tabs (Dashboard, Configuration, Filtering & Scoring), a Running badge while a run is live, a ? button that opens the welcome guide, and the Light/Dark toggle.
+Every page shares one header: the name MediaReducer over MEDIA LIBRARY MANAGER, three tabs (Dashboard, Configuration, Filtering & Scoring), a run badge while a run is live (Running, Cleaning or Debugging), a ? button that opens the welcome guide, and the Light/Dark toggle.
 
 ### settings-pages
 
@@ -254,7 +254,7 @@ The two settings pages open with the page title and Revert and Save at the top r
 
 Applies to: static/css, templates; phone, mobile, responsive
 
-Layout holds from 320px up. On phones the header, the run stats and the connection cards restack and no number breaks across lines. There is no single breakpoint scale: each component breaks where it stops fitting. The common ones are 640px (phone: pills and small buttons shrink, the run stats restack), 768px (the header goes to one row) and 400px and under (the header tightens).
+Layout holds from 320px up. On phones the header, the run stats and the connection cards restack and no number breaks across lines. There is no single breakpoint scale: each component breaks where it stops fitting. The common ones are 768px (the header goes to one row), 640px (pills drop to 24px and toasts span the bottom), 575px (the run stats go two by two), 520px and 390px (small buttons drop to 28px, then 26px) and 400px and under (the header tightens).
 
 ### em-dash-for-missing
 
@@ -266,13 +266,13 @@ A missing figure is an em dash, never 0: 0 means measured and found none, and a 
 
 Applies to: static/css, templates; focus, keyboard
 
-Keyboard focus is visible on everything you can tab to: a 2px outline in border-accent, offset 2px, on buttons, links, tabs, pills, checkboxes, switches and sliders. Fields and dropdowns show it as a 2px ring of bg-accent around their own edge.
+Keyboard focus is visible on everything you can tab to: a 2px outline in border-accent, offset 2px, on buttons, close buttons, tabs, linked pills, checkboxes, switches and sliders. Fields and dropdowns show it as a 2px ring of bg-accent around their own edge. Plain text links keep the browser's own focus ring.
 
 ### control-sizes
 
 Applies to: static/css, templates; height, size, button, field, dropdown
 
-Controls that share a row are the same height. The base sizes are 32px for buttons, state pills and inline dropdowns, and 34px for fields and full dropdowns. Open gaps are in the tracker as B31: Filtering & Scoring's number fields are 42px, and on phones small buttons drop to 26px and pills to 24px, under the 44px tap target.
+Controls that share a row are the same height. The base sizes are 32px for buttons, state pills and inline dropdowns, and 34px for fields and full dropdowns. Open gaps are in the tracker as B4: Filtering & Scoring's number fields are 42px, and on phones small buttons drop to 28px (520px and under) and 26px (390px and under) and pills to 24px, all under the 44px tap target.
 
 ### page-width
 
@@ -562,7 +562,7 @@ This page's own rules:
 
 Applies to: static/css, static/js, templates; modal, popup, dialog
 
-Popups are one family: a Bootstrap modal with .pr-popup, plus --fill for a popup that fills the viewport and --table for one holding a table. They are the welcome guide, the confirm dialog, the IMDb help, Deletion History and the library folder browser. Close is a quiet outline button at the foot, and a close x at the top right.
+For Popups. Popups are one family: a Bootstrap modal with .pr-popup, plus --fill for a popup that fills the viewport and --table for one holding a table. They are the welcome guide, the confirm dialog, the IMDb help, Deletion History and the library folder browser. Each has a close x at the top right. The foot holds a quiet outline Close (Cancel on the confirm dialog), except Deletion History, whose foot is Download and Erase log, and the folder browser, which has none. Debug mode's output box is the one dialog outside the family.
 
 ##### popups/confirm-deletes
 
@@ -574,4 +574,4 @@ A confirmation before anything is deleted names what will be deleted and when, a
 
 Applies to: static/css, static/js, templates; toast
 
-Toasts are tinted from popup-bg toward their meaning (info, success, warning, danger) by color-mix, so they sit in the palette in both themes.
+For Popups. Toasts are tinted from popup-bg toward their meaning by color-mix (info toward text-accent, success toward the steel-blue accent, warning toward text-warning, danger toward text-danger), so they sit in the palette in both themes.
