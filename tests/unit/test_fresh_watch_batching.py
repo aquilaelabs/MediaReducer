@@ -5,9 +5,9 @@ one URL is an HTTP 414, which read every Jellyfin movie as unverifiable and
 shrank a Debug Cleanup's deletable set to just the Plex-only stragglers.
 
 Pinned here: the ids go out in batches small enough to fit a URL; every id is
-still read; and a failed batch discards the WHOLE user's read rather than
-keeping a partial sum — partial per-user data could undercount plays, and an
-undercount leans toward deleting."""
+still read; and a failed batch leaves every Jellyfin id unverifiable — a sum
+missing one user's plays undercounts, and the delete-time check reads an
+undercount as "not watched since it was marked"."""
 import os
 import sys
 import tempfile
@@ -49,9 +49,11 @@ check("plays sum across BOTH users, batched exactly like unbatched",
       all(v["play_count"] == 2 for v in out.values()),
       {k: v for k, v in list(out.items())[:2]})
 
-# A batch that fails mid-user: that user's whole read is discarded — the other
-# user still answers, so the ids stay verifiable but count only ONE user's
-# plays, exactly what a whole-request failure produced before batching.
+# A batch that fails mid-user. The other user still answers, but a sum without
+# u2 cannot say whether u2 watched anything since the movie was marked, and the
+# delete-time check (_confirmed_unwatched) would read the shortfall as "no new
+# watch". So no Jellyfin id comes back at all: every one is unverifiable, and
+# every one is spared.
 fail_for = {"u2"}
 def flaky_request(path, params):
     if any(f"Users/{u}/" in path for u in fail_for) and "00000000000000000000000000000064" in params["Ids"]:
@@ -61,10 +63,16 @@ E._jellyfin_request = flaky_request
 
 calls.clear()
 out = E._fresh_watch_data(IDS)
-check("a mid-user batch failure discards that user's read entirely",
-      all(v["play_count"] == 1 for v in out.values()),
-      sorted({v["play_count"] for v in out.values()}))
-check("...while the healthy user keeps every id verifiable", len(out) == 250, len(out))
+check("one user's failed read leaves every Jellyfin id unverifiable", out == {}, len(out))
+
+# The case that matters: a movie only u2 watched since it was marked. The
+# snapshot knew 1 play (u1's); u1 still reads 1; u2's new play is unreadable.
+snap = {"source_id": None, "jf_source_id": IDS[150], "plays": 1, "last_played": 0}
+check("...so a movie only the unreadable user watched is never confirmed unwatched",
+      E._confirmed_unwatched(snap, out) is False)
+fail_for = set()
+check("...and with every user read, an unwatched movie is confirmed as before",
+      E._confirmed_unwatched(dict(snap, plays=2), E._fresh_watch_data(IDS)) is True)
 
 print("RESULT:", "PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

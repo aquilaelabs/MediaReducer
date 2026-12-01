@@ -42,23 +42,22 @@
 .metric-swatch--recency{background:var(--score-history)}
 .score-balance-card{padding:12px 14px}
 /* Eligibility filters and Scoring & Ordering share one 4-column grid + 12px gap
-   so their boxes line up; the balance slider spans 2 columns. */
+   so their boxes line up, four cards to a row. */
 .score-explorer-shell .filter-score-grid{grid-template-columns:repeat(4,minmax(0,1fr))}
 .score-order-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;align-items:stretch}
-.score-order-grid .score-balance-card{grid-column:span 2}
 @media (max-width:900px){
   .score-explorer-shell .filter-score-grid,
   .score-order-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .score-order-grid .score-balance-card{grid-column:span 2}
 }
 @media (max-width:560px){
   .score-explorer-shell .filter-score-grid,
   .score-order-grid{grid-template-columns:1fr}
-  .score-order-grid .score-balance-card{grid-column:auto}
 }
 .score-balance-track{position:relative}
 .score-balance-track::before{content:"";position:absolute;left:50%;top:4px;bottom:4px;width:2px;transform:translateX(-50%);background:var(--border-strong);border-radius:1px;pointer-events:none}
 .score-balance-track .form-range{position:relative;z-index:1}
+/* The same sunken track with no centre mark: a dial with one off end, not a balance. */
+.score-balance-track--plain::before{display:none}
 /* Match the movie-fact slider tracks: the outer card's tone
    (--bubble-field-bg) so tracks sink into their lighter bubbles. */
 .score-balance-track .form-range::-webkit-slider-runnable-track{

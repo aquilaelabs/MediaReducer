@@ -44,7 +44,7 @@ BASE_ITEMS = [
      "ProviderIds": {"Tmdb": "111", "Imdb": "tt111"},
      "MediaSources": [{"Size": 3_000_000_000, "Bitrate": 8_000_000,
                        "MediaStreams": [{"Type": "Audio"},
-                                        {"Type": "Video", "Height": 1080}]}]},
+                                        {"Type": "Video", "Height": 1080, "Codec": "HEVC"}]}]},
     {"Id": "B", "Name": "Bravo", "ProductionYear": 2019,
      "Path": "/data/Movies/Bravo (2019)/bravo.mkv",
      "DateCreated": "2019-05-05T00:00:00Z",
@@ -119,6 +119,9 @@ check("year and title normalized", a["year"] == 2020 and a["title"] == "Alpha")
 check("file_size read from MediaSources", E.parse_int(a["file_size"], 0) == 3_000_000_000)
 check("bitrate converted bits/sec -> kbps", E.parse_int(a["bitrate"], 0) == 8000)
 check("video resolution taken from the Video stream height", a["video_resolution"] == "1080")
+check("video codec taken from the Video stream, lower-cased", a["video_codec"] == "hevc")
+check("a movie whose stream names no codec carries None, not a guess",
+      all(r["video_codec"] is None for t, r in rows.items() if t != "Alpha"))
 check("tmdb/imdb pulled from ProviderIds", a["tmdb_id"] == "111" and a["imdb_id"] == "tt111")
 check("DateCreated parsed to added_at epoch",
       a["added_at"] == E._jellyfin_date_to_epoch("2020-01-02T03:04:05Z"))

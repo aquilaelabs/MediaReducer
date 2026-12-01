@@ -716,6 +716,7 @@ def _normalize_retention_scoring(cfg: dict) -> None:
         cfg["SCORE_BALANCE"] = 50
     cfg["MAX_IMDB_RATING"] = _clamp_max_imdb_rating(cfg.get("MAX_IMDB_RATING"))
     cfg["NEAR_TIE_PTS"] = _clamp_near_tie_pts(cfg.get("NEAR_TIE_PTS", 2))
+    cfg["QUALITY_BIAS"] = _clamp_quality_bias(cfg.get("QUALITY_BIAS", 0))
     cfg["MAX_STALENESS_MONTHS"] = _clamp_staleness_months(cfg.get("MAX_STALENESS_MONTHS", 36))
 
 
@@ -748,6 +749,15 @@ def _clamp_near_tie_pts(value):
         return round(max(0.5, min(25.0, float(value))), 1)
     except (TypeError, ValueError):
         return None
+
+
+def _clamp_quality_bias(value):
+    """Quality bias, 0–100 in whole steps: how far the pick inside the near-tie
+    group leans from fewest titles toward lowest quality. Default 0 (off)."""
+    try:
+        return int(max(0, min(100, round(float(value)))))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _clamp_staleness_months(value):
@@ -3079,7 +3089,7 @@ def run_reconcile(*, refetch: bool, trigger: str) -> None:
 # nothing. test_settings_take_effect_on_save pins both halves.
 _RECONCILE_PURE_KEYS = (
     "SCORE_BALANCE", "GRACE_PERIOD_DAYS", "MAX_IMDB_RATING", "NEAR_TIE_PTS",
-    "MAX_STALENESS_MONTHS", "SKIP_UNPLAYED_MOVIES", "MOVIE_CLEANUP_ENABLED",
+    "QUALITY_BIAS", "MAX_STALENESS_MONTHS", "SKIP_UNPLAYED_MOVIES", "MOVIE_CLEANUP_ENABLED",
     "HEADROOM_GB", "REDLINE_GB", "REDLINE_ONLY_MODE", "MAX_LIBRARY_GB",
 )
 _RECONCILE_REFETCH_KEYS = (
@@ -5815,9 +5825,10 @@ def _sonarr_series_for(series_list: list, entry: dict, folder_name: str) -> dict
 
 
 def _delete_tv_season(cfg: dict, entry: dict, report: dict) -> bool:
-    """Delete one season: unmonitor it in Sonarr first WHEN Sonarr is
-    configured (it is optional and cleanup-only), then remove its episode
-    files — freshly listed by the media server that indexed the series — from
+    """Delete one season: list its episode files (freshly, from the media
+    server that indexed the series) and check every one — path, symlink,
+    hardlink — then unmonitor it in Sonarr WHEN Sonarr is configured (it is
+    optional and cleanup-only), then remove those files from
     under the resolved series folder, then tidy any now-empty season
     directory and ask Sonarr to rescan. Returns True when the mark is
     finished; False leaves it marked for the next pass. Any doubt — an id
@@ -5856,7 +5867,37 @@ def _delete_tv_season(cfg: dict, entry: dict, report: dict) -> bool:
     except OSError as e:
         return skip(f"could not verify the series folder ({e})")
 
-    # 1) Unmonitor the season FIRST, when Sonarr is part of the setup.
+    # 1) The season's files, as the media server that indexed the series
+    #    knows them — relative paths joined to OUR resolved series folder
+    #    (the server's absolute paths are in its own container namespace).
+    rels, err = _tv_season_relpaths(cfg, sid, entry.get("season"), series_dir.name)
+    if err:
+        return skip(err)
+
+    # Checked before anything changes, so a season that cannot be deleted is
+    # skipped whole: nothing unmonitored in Sonarr, nothing unlinked. The delete
+    # loop below repeats the path guards as its own last line of defence.
+    for rp, _want in rels:
+        if not rp.parts or rp.is_absolute() or any(p in ("..", ".") for p in rp.parts):
+            return skip(f"unsafe file path from the media server: {str(rp)!r}")
+        target = series_dir.joinpath(*rp.parts)
+        try:
+            if target.is_symlink():
+                return skip(f"refusing a symlink: {target}")
+            if not target.is_file():
+                continue
+            if not target.resolve().is_relative_to(series_real):
+                return skip(f"file escapes the series folder: {target}")
+            # Another name shares this file's data (a hardlink, usually a
+            # download still seeding): deleting the season would free nothing.
+            if target.stat().st_nlink > 1:
+                return skip(f"{target.name} is hardlinked to another file on the disk "
+                            f"(often a download still seeding), so deleting this season "
+                            f"would free no space")
+        except OSError as e:
+            return skip(f"could not check {target} ({e})")
+
+    # 2) Unmonitor the season BEFORE deleting, when Sonarr is part of the setup.
     #    Deleting a monitored season just queues its re-download; if Sonarr is
     #    configured but won't take the change, nothing is deleted. No Sonarr
     #    configured = nothing manages downloads, nothing to unmonitor.
@@ -5897,13 +5938,6 @@ def _delete_tv_season(cfg: dict, entry: dict, report: dict) -> bool:
                               timeout=20, method="PUT", payload=match)
         except Exception as e:
             return skip(f"could not unmonitor the season in Sonarr ({e})")
-
-    # 2) The season's files, as the media server that indexed the series
-    #    knows them — relative paths joined to OUR resolved series folder
-    #    (the server's absolute paths are in its own container namespace).
-    rels, err = _tv_season_relpaths(cfg, sid, entry.get("season"), series_dir.name)
-    if err:
-        return skip(err)
 
     deleted, freed, dirs = 0, 0, set()
 
@@ -9645,8 +9679,8 @@ def _normalized_monitor_dirs(cfg: dict) -> list[str]:
 _PLAN_CONFIG_KEYS = (
     "HEADROOM_GB", "REDLINE_GB", "REDLINE_ONLY_MODE", "MAX_LIBRARY_GB",
     "GRACE_PERIOD_DAYS", "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES",
-    "MAX_IMDB_RATING", "SCORE_BALANCE", "NEAR_TIE_PTS", "MAX_STALENESS_MONTHS",
-    "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED", "_SCORING_CURVES",
+    "MAX_IMDB_RATING", "SCORE_BALANCE", "NEAR_TIE_PTS", "QUALITY_BIAS",
+    "MAX_STALENESS_MONTHS", "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED", "_SCORING_CURVES",
 )
 
 
@@ -10251,6 +10285,7 @@ def _score_page_config(cfg: dict) -> dict:
         "GRACE_PERIOD_DAYS": cfg.get("GRACE_PERIOD_DAYS", 0),
         "PROTECT_JELLYFIN_FAVORITES": bool(cfg.get("PROTECT_JELLYFIN_FAVORITES")),
         "NEAR_TIE_PTS": cfg.get("NEAR_TIE_PTS", 2),
+        "QUALITY_BIAS": cfg.get("QUALITY_BIAS", 0),
         "MAX_STALENESS_MONTHS": cfg.get("MAX_STALENESS_MONTHS", 36),
         "USE_JELLYFIN": bool(cfg.get("USE_JELLYFIN")),
         # Last entered values of the optional fields, kept while disabled so the
@@ -10850,6 +10885,7 @@ def api_save_score_config():
             "GRACE_PERIOD_DAYS": "Minimum age (grace period)",
             "MAX_IMDB_RATING": "Maximum IMDb rating",
             "NEAR_TIE_PTS": "The file-size-optimization window",
+            "QUALITY_BIAS": "The quality bias",
             "MAX_STALENESS_MONTHS": "Max staleness",
             "TV_SERIES_WATCH_BUMP": "The all-season watch boost",
             "TV_WATCH_WEIGHT": "The TV watch weight",
@@ -10904,6 +10940,10 @@ def api_save_score_config():
                 if tie_val < 0.5:
                     raise ValueError("The file-size-optimization window must be at least 0.5 points — uncheck it instead.")
             updates["NEAR_TIE_PTS"] = _clamp_near_tie_pts(raw_tie)
+
+        if "QUALITY_BIAS" in payload:
+            bias_val = _float_field("QUALITY_BIAS", 0, 100)
+            updates["QUALITY_BIAS"] = int(round(bias_val))
 
         if "TV_SERIES_WATCH_BUMP" in payload:
             bump_val = _float_field("TV_SERIES_WATCH_BUMP", 0, 25)
@@ -11178,7 +11218,7 @@ def _carry_forward_omitted_fields(cfg: dict, saved_cfg: dict) -> list:
     # quietly reverting someone's setting.
     _score_fields = ("GRACE_PERIOD_DAYS", "MAX_IMDB_RATING", "SCORE_BALANCE",
                      "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES",
-                     "NEAR_TIE_PTS", "MAX_STALENESS_MONTHS",
+                     "NEAR_TIE_PTS", "QUALITY_BIAS", "MAX_STALENESS_MONTHS",
                      "MOVIE_CLEANUP_ENABLED", "TV_CLEANUP_ENABLED",
                      "TV_SEASON_ELIGIBILITY", "TV_MAX_SEASON_EPISODES",
                      "TV_WATCH_WEIGHT", "TV_SERIES_WATCH_BUMP",

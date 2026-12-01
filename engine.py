@@ -2100,7 +2100,7 @@ def _load_config_from_file():
     global MONITOR_DIRS, MOVIE_EXTENSIONS
     global PROTECTED_COLLECTIONS, GRACE_PERIOD_DAYS, SKIP_UNPLAYED_MOVIES, PROTECT_JELLYFIN_FAVORITES, MAX_IMDB_RATING
     global MOVIE_CLEANUP_ENABLED
-    global SCORE_BALANCE, HISTORY_WEIGHT, QUALITY_WEIGHT, NEAR_TIE_PTS, MAX_STALENESS_MONTHS
+    global SCORE_BALANCE, HISTORY_WEIGHT, QUALITY_WEIGHT, NEAR_TIE_PTS, QUALITY_BIAS, MAX_STALENESS_MONTHS
     global RADARR_OVERSEERR_SECTION_ID, RADARR_OVERSEERR_SECTION_ID_SOURCE, IMDB_RATINGS_URL, IMDB_RATINGS_MAX_AGE_DAYS
     global LOG_RETENTION_DAYS, KEEP_INTERRUPTED_LOGS
     global TAUTULLI_APPDATA, RADARR_APPDATA
@@ -2170,6 +2170,8 @@ def _load_config_from_file():
     HISTORY_WEIGHT, QUALITY_WEIGHT = score_balance_weights(SCORE_BALANCE)
     # Near-tie window in score points; None turns file size optimization off.
     if "NEAR_TIE_PTS" in _c: NEAR_TIE_PTS = _num("NEAR_TIE_PTS", _c["NEAR_TIE_PTS"], default=2.0)
+    # 0–100 lean from fewest titles toward lowest quality inside the near-tie group.
+    if "QUALITY_BIAS" in _c: QUALITY_BIAS = _num("QUALITY_BIAS", _c["QUALITY_BIAS"], default=0)
     if "MAX_STALENESS_MONTHS" in _c: MAX_STALENESS_MONTHS = _num("MAX_STALENESS_MONTHS", _c["MAX_STALENESS_MONTHS"], default=SCORING["RECENCY_DEFAULT_MONTHS"])
     if "RADARR_OVERSEERR_SECTION_ID" in _c:
         _section = str(_c["RADARR_OVERSEERR_SECTION_ID"]).strip() if _c["RADARR_OVERSEERR_SECTION_ID"] is not None else ""
@@ -2355,8 +2357,8 @@ def load_pending() -> dict:
 _PLAN_CONFIG_KEYS = (
     "HEADROOM_GB", "REDLINE_GB", "REDLINE_ONLY_MODE", "MAX_LIBRARY_GB",
     "GRACE_PERIOD_DAYS", "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES",
-    "MAX_IMDB_RATING", "SCORE_BALANCE", "NEAR_TIE_PTS", "MAX_STALENESS_MONTHS",
-    "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED", "_SCORING_CURVES",
+    "MAX_IMDB_RATING", "SCORE_BALANCE", "NEAR_TIE_PTS", "QUALITY_BIAS",
+    "MAX_STALENESS_MONTHS", "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED", "_SCORING_CURVES",
 )
 # Raw config values for those keys, captured verbatim at config load so the
 # stamp and the app compare like with like (both sides read config.json).
@@ -2458,6 +2460,11 @@ def write_plan_to_queue(planned, scheduled_count=0) -> tuple[dict, int, int, lis
         # the queue carries what cleanup_radarr needs (TMDB id + Plex section).
         entry["tmdb_id"] = cand.get("tmdb_id")
         entry["section_id"] = cand.get("section_id")
+        # Picture quality, so a delete from the queue makes the same Quality
+        # bias pick inside the near-tie group as the plan that marked it.
+        entry["resolution"] = cand.get("resolution")
+        entry["bitrate"] = parse_int(cand.get("bitrate"), 0)
+        entry["video_codec"] = cand.get("video_codec")
         kept[key] = entry
     dropped = len(mark_store) - sum(1 for k in mark_store if k in kept)
     save_pending(kept, stamp_thresholds=True)
@@ -2564,6 +2571,8 @@ def debug_startup():
         f"(watch+added history {HISTORY_WEIGHT * 100:.0f}% / IMDb quality {QUALITY_WEIGHT * 100:.0f}%)")
     log(f"Max staleness (recency window): {MAX_STALENESS_MONTHS} months")
     log(f"File size optimization: {f'{NEAR_TIE_PTS:g}-pt near-tie window' if NEAR_TIE_PTS else 'off'}")
+    log(f"Quality bias: {QUALITY_BIAS:g}/100"
+        + ("" if NEAR_TIE_PTS else " (inactive: file size optimization is off)"))
     log(f"Scoring constants: {json.dumps(SCORING, separators=(',', ':'))}")
     log("ELIGIBILITY FILTERS:")
     if not MOVIE_CLEANUP_ENABLED:
@@ -3785,6 +3794,7 @@ def get_all_movies_from_jellyfin():
         size = 0
         bitrate_kbps = 0
         resolution = None
+        codec = None
         for ms in (item.get("MediaSources") or []):
             if not isinstance(ms, dict):
                 continue
@@ -3802,6 +3812,8 @@ def get_all_movies_from_jellyfin():
                 if stype == "video" and resolution is None:
                     if stream.get("Height"):
                         resolution = str(stream.get("Height"))
+                    if stream.get("Codec") and codec is None:
+                        codec = str(stream.get("Codec")).lower()
         prov = {str(k).lower(): v for k, v in (item.get("ProviderIds") or {}).items()}
         rows[item_id] = {
             "rating_key":  f"jf:{item_id}",
@@ -3820,6 +3832,7 @@ def get_all_movies_from_jellyfin():
             # Retention-score inputs (names match Tautulli row fields).
             "video_resolution": resolution,
             "bitrate":          bitrate_kbps,
+            "video_codec":      codec,
             "_jf_users":        0,
             "_jf_favorite":     False,
         }
@@ -4228,6 +4241,7 @@ def _fresh_watch_data(source_ids) -> dict:
     if USE_JELLYFIN and jf_ids:
         agg = {jid: {"play_count": 0, "last_played": 0, "favorite": False} for jid in jf_ids}
         seen: set = set()          # jf ids at least one user actually returned
+        any_user_failed = False
         try:
             uids = list(_jellyfin_user_ids())
         except Exception as e:
@@ -4252,6 +4266,11 @@ def _fresh_watch_data(source_ids) -> dict:
                     user_failed = True
                     break
             if user_failed:
+                # One user's plays missing from the sum reads every movie as
+                # watched less than it was: a movie only that user watched since
+                # it was marked would pass as still unwatched. Finish reading
+                # (the log names each failure) but keep none of it.
+                any_user_failed = True
                 continue
             for item in items:
                 jid = str(item.get("Id"))
@@ -4266,6 +4285,10 @@ def _fresh_watch_data(source_ids) -> dict:
                 lp = _jellyfin_date_to_epoch(ud.get("LastPlayedDate"))
                 if lp > a["last_played"]:
                     a["last_played"] = lp
+        if any_user_failed:
+            log("Re-verify: a Jellyfin user's watch data could not be read, so no Jellyfin "
+                "movie can be confirmed unwatched this time; they are spared.")
+            seen = set()
         for jid in seen:            # omit ids no user returned; unverifiable, not "0 plays"
             out["jf:" + jid] = agg[jid]
 
@@ -4427,7 +4450,8 @@ def _reverify_marked_queue(store, snapshot_by_path, to_free_bytes, *, now=None, 
         selectors would disagree every cycle and the marks would churn."""
         pool = sorted(paths, key=lambda p: eff[p])
         pend = [{"retention_score": eff[p], "file_size": _size(p),
-                 "title": str(store[p].get("title") or p), "_p": p} for p in pool]
+                 "title": str(store[p].get("title") or p), "_p": p,
+                 **_entry_quality(store[p])} for p in pool]
         tie, chosen, freed = [], [], 0
         while (pend or tie) and freed < to_free_bytes:
             c = _pop_next_deletion(pend, tie, to_free_bytes - freed, quiet=True)
@@ -4603,7 +4627,9 @@ def _snapshot_entry(title, year, rating, votes, plays, users,
                     last_played, added_at, size_bytes,
                     protected=False, favorite=False, excluded=False,
                     source_id=None, jf_source_id=None,
-                    tmdb_id=None, section_id=None, path=None) -> dict:
+                    tmdb_id=None, section_id=None, path=None,
+                    resolution=None, bitrate=0, video_codec=None,
+                    hardlinked=False) -> dict:
     return {
         # Resolved /library path; the join key the incremental re-verify uses to
         # look up a marked movie's scoring inputs. Internal only: stripped from
@@ -4637,6 +4663,9 @@ def _snapshot_entry(title, year, rating, votes, plays, users,
         # reconcile apply the filter settings to these.
         "protected": bool(protected),
         "favorite": bool(favorite),
+        # Another name on the disk shares this file's data (a hardlink, most
+        # often a download still seeding), so deleting it would free nothing.
+        "hardlinked": bool(hardlinked),
         # Set when the scan hard-excluded this movie for a reason the reconcile
         # can't recompute (a Plex/Jellyfin identity mismatch), so the reconcile
         # keeps it out of the eligible set.
@@ -4646,7 +4675,77 @@ def _snapshot_entry(title, year, rating, votes, plays, users,
         # exact int-or-str the API returned round-trips).
         "tmdb_id": tmdb_id,
         "section_id": section_id,
+        # Picture quality, for the Quality bias pick inside the near-tie group:
+        # a plan rebuilt from the snapshot has to rank files the way the scan
+        # that wrote it would.
+        "resolution": str(resolution) if resolution else None,
+        "bitrate": parse_int(bitrate, 0),
+        "video_codec": str(video_codec) if video_codec else None,
     }
+
+
+# A scan that finds under half the watched titles the last snapshot had (among
+# the movies both know) reads as lost watch history, not a household that
+# stopped watching. Below the floor there is too little history to judge.
+HISTORY_COLLAPSE_FLOOR = 10
+HISTORY_COLLAPSE_RATIO = 0.5
+
+
+def _watched(row) -> bool:
+    return parse_int(row.get("plays"), 0) > 0 or parse_int(row.get("last_played"), 0) > 0
+
+
+def _watch_history_collapse(old_rows, new_by_path):
+    """(watched before, watched now) over the movies both snapshots hold, when
+    the new scan's count has fallen below HISTORY_COLLAPSE_RATIO of the old one;
+    None when history looks intact or there is too little of it to judge.
+
+    Watch history only grows on its own. A Tautulli reinstall, a reset of its
+    database, or Plex or Jellyfin pointed at a fresh one hands back the whole
+    catalogue with every play count at 0, and a scan that believed it would
+    score every loved movie as never watched and put it first in line."""
+    old_watched = new_watched = 0
+    for row in old_rows or []:
+        if not isinstance(row, dict) or (row.get("media_type") or "movie") != "movie":
+            continue
+        new = new_by_path.get(row.get("path"))
+        if new is None or not _watched(row):
+            continue
+        old_watched += 1
+        new_watched += 1 if _watched(new) else 0
+    if old_watched < HISTORY_COLLAPSE_FLOOR:
+        return None
+    if new_watched >= old_watched * HISTORY_COLLAPSE_RATIO:
+        return None
+    return old_watched, new_watched
+
+
+def _guard_watch_history(new_by_path) -> None:
+    """Stop a scan whose watch history has collapsed since the last snapshot,
+    before the snapshot is overwritten and before anything is scored or deleted.
+    A Simulate is how a person accepts history they cleared on purpose: it logs
+    the drop and writes the new snapshot, which every later run compares with."""
+    try:
+        with db.connect(DB_FILE) as conn:
+            old_rows = (db.read_snapshot(conn) or {}).get("movies") or []
+    except Exception as e:
+        log(f"WARN: could not read the last library snapshot to check watch history ({e}).")
+        return
+    drop = _watch_history_collapse(old_rows, new_by_path)
+    if drop is None:
+        return
+    before, now = drop
+    if RUN_MODE == "debug_sim":
+        log(f"WARN: watch history dropped from {before} watched movies to {now} since the "
+            f"last scan. This Simulate accepts it: later runs compare with the history "
+            f"read now.")
+        return
+    _abort_api_failure(
+        f"Watch history looks lost: {before} movies had been watched at the last scan, "
+        f"only {now} now. Nothing was deleted. If Tautulli, Plex or Jellyfin lost its "
+        f"history, restore it and run again; if you cleared it on purpose, run Simulate "
+        f"once to accept it.",
+        detail=f"watched before={before} now={now} (movies in both scans)")
 
 
 def _write_library_snapshot(movies: list) -> None:
@@ -4686,13 +4785,119 @@ def _write_library_snapshot(movies: list) -> None:
 # setting (None = off). The Score Explorer's popNextDeletion() mirrors the
 # logic below; change one side only and the preview diverges from the run.
 NEAR_TIE_PTS = 2.0
+# The "Quality bias" setting, 0–100: how far the pick inside the near-tie group
+# leans from the fewest-titles order toward the lowest-quality file. 0 is the
+# fewest-titles order exactly; it only ever reorders members of the group.
+QUALITY_BIAS = 0
+
+# Roughly how much picture a codec gets from each kilobit, against H.264. Only
+# used to compare files' bitrates, so the factors need to be fair, not exact: an
+# HEVC file at half an H.264 file's bitrate is about as good, and ranking it as
+# the worse copy would delete good encodes first. Unknown codecs count as H.264.
+_CODEC_EFFICIENCY = {
+    "h264": 1.0, "avc": 1.0, "avc1": 1.0, "x264": 1.0,
+    "hevc": 1.6, "h265": 1.6, "x265": 1.6, "hev1": 1.6, "hvc1": 1.6,
+    "av1": 1.8, "av01": 1.8,
+    "vp9": 1.5, "vp8": 0.9,
+    "vc1": 0.9, "wmv3": 0.8,
+    "mpeg4": 0.7, "xvid": 0.7, "divx": 0.7,
+    "mpeg2video": 0.5, "mpeg2": 0.5, "mpeg1video": 0.4,
+}
 
 
-def _pop_from_tie_group(tie_group: list, remaining_bytes, *, quiet=False):
+def _resolution_height(value):
+    """Vertical resolution as an integer for quality comparison; unknown
+    values rank lowest (0) and defer to the bitrate/size fallbacks."""
+    s = str(value or "").strip().lower().rstrip("pi")
+    if not s:
+        return 0
+    aliases = {"4k": 2160, "8k": 4320, "uhd": 2160, "hd": 720, "sd": 480}
+    if s in aliases:
+        return aliases[s]
+    try:
+        return max(0, int(float(s)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _quality_key(c):
+    """A file's picture quality as a comparable (height, H.264-equivalent kbps),
+    or None when the servers reported neither — a TV season, or a row from before
+    these were stored. Resolution decides first: a 4K file at 15 Mbps outranks a
+    1080p one at 20."""
+    height = _resolution_height(c.get("resolution"))
+    kbps = parse_int(c.get("bitrate"), 0)
+    if not height and not kbps:
+        return None
+    codec = str(c.get("video_codec") or "").strip().lower()
+    return (height, kbps * _CODEC_EFFICIENCY.get(codec, 1.0))
+
+
+def _entry_quality(entry) -> dict:
+    """The picture-quality fields a stored queue entry carries, in the shape
+    _quality_key reads, for the selection loops that work from the queue."""
+    if not isinstance(entry, dict):
+        return {}
+    return {"resolution": entry.get("resolution"), "bitrate": entry.get("bitrate"),
+            "video_codec": entry.get("video_codec")}
+
+
+def _describe_quality(c):
+    """'1080p HEVC, 6.2 Mbps' for the run log; '' when nothing is known."""
+    parts = []
+    height = _resolution_height(c.get("resolution"))
+    codec = str(c.get("video_codec") or "").strip()
+    if height:
+        parts.append(f"{height}p" + (f" {codec.upper()}" if codec else ""))
+    elif codec:
+        parts.append(codec.upper())
+    kbps = parse_int(c.get("bitrate"), 0)
+    if kbps:
+        parts.append(f"{kbps / 1000:.1f} Mbps")
+    return ", ".join(parts)
+
+
+def _tie_group_order(tie_group: list, remaining_bytes, bias) -> list:
+    """Indices of tie_group in the order the next pick prefers them.
+
+    The fewest-titles order first: members that cover the remaining target,
+    smallest first; then the rest, largest first; score breaks a size tie and
+    plan order (a stable sort) breaks the rest. With a quality bias each member
+    is placed by a blend of its rank there and its quality rank, lowest quality
+    first, both scaled 0–1 across the group. A member of unknown quality sits
+    in the middle of the quality ranks, so missing data neither condemns a file
+    nor shields it. The fewest-titles rank breaks a blend tie, so at 0 this is
+    exactly that order."""
+    def size_key(i):
+        c = tie_group[i]
+        size = parse_int(c.get("file_size"), 0)
+        if size >= remaining_bytes:
+            return (0, size, c["retention_score"])
+        return (1, -size, c["retention_score"])
+    order = sorted(range(len(tie_group)), key=size_key)
+    b = max(0.0, min(100.0, float(bias or 0))) / 100.0
+    if b <= 0 or len(order) < 2:
+        return order
+    n = len(order)
+    size_rank = {i: pos / (n - 1) for pos, i in enumerate(order)}
+    keys = {i: _quality_key(tie_group[i]) for i in order}
+    levels = sorted({k for k in keys.values() if k is not None})
+    def quality_rank(i):
+        k = keys[i]
+        if k is None or len(levels) < 2:
+            return 0.5
+        return levels.index(k) / (len(levels) - 1)
+    return sorted(order, key=lambda i: ((1 - b) * size_rank[i] + b * quality_rank(i),
+                                        size_rank[i]))
+
+
+def _pop_from_tie_group(tie_group: list, remaining_bytes, *, quiet=False, bias=None):
     """Pick from the boundary tie group: if any single member covers the
     remaining target, the SMALLEST one that covers it goes; otherwise the
-    largest tied file goes first. quiet suppresses the log line (the tick's
-    mark re-selection runs this in a convergence loop and must not spam).
+    largest tied file goes first. A Quality bias (bias, default the
+    QUALITY_BIAS setting) leans that toward the lowest-quality member — see
+    _tie_group_order. quiet suppresses the log line (the tick's mark
+    re-selection runs this in a convergence loop and must not spam).
 
     Smallest-that-covers, not lowest-scoring-that-covers. Everything in this
     group is near-tied — that is what put it here — so the scores are
@@ -4705,30 +4910,26 @@ def _pop_from_tie_group(tie_group: list, remaining_bytes, *, quiet=False):
     strict, and the group arrives in plan order, which is where the remaining
     tiebreaks live (never-watched, lowest IMDb rating, oldest added). Any other
     key here would delete a movie other than the one at the top of the queue."""
-    best_i = None
-    best_key = None
-    for i, c in enumerate(tie_group):
-        size = parse_int(c.get("file_size"), 0)
-        if size >= remaining_bytes:
-            key = (size, c["retention_score"])
-            if best_key is None or key < best_key:
-                best_key = key
-                best_i = i
-    if best_i is not None:
-        chosen = tie_group.pop(best_i)
-        if not quiet:
+    bias = QUALITY_BIAS if bias is None else bias
+    plain = _tie_group_order(tie_group, remaining_bytes, 0)[0]
+    best_i = _tie_group_order(tie_group, remaining_bytes, bias)[0]
+    chosen = tie_group[best_i]
+    if not quiet:
+        size_gb = bytes_to_gb(parse_int(chosen.get("file_size"), 0))
+        quality = _describe_quality(chosen)
+        if best_i != plain:
+            passed = tie_group[plain]
+            log(f"Quality bias: {chosen['title']} ({size_gb:.1f} GB"
+                f"{', ' + quality if quality else ''}, score {chosen['retention_score']:.1f}) "
+                f"goes before {passed['title']} "
+                f"({bytes_to_gb(parse_int(passed.get('file_size'), 0)):.1f} GB"
+                f"{', ' + _describe_quality(passed) if _describe_quality(passed) else ''}) "
+                "— picked from the tied group as the lower-quality file.")
+        elif parse_int(chosen.get("file_size"), 0) >= remaining_bytes:
             log(f"File size optimization: {chosen['title']} "
-                f"({bytes_to_gb(parse_int(chosen.get('file_size'), 0)):.1f} GB, score "
+                f"({size_gb:.1f} GB, score "
                 f"{chosen['retention_score']:.1f}) covers the remaining "
                 f"{bytes_to_gb(remaining_bytes):.1f} GB — picked from the tied group.")
-        return chosen
-    best_i = 0
-    best_key = None
-    for i, c in enumerate(tie_group):
-        key = (-parse_int(c.get("file_size"), 0), c["retention_score"])
-        if best_key is None or key < best_key:
-            best_key = key
-            best_i = i
     return tie_group.pop(best_i)
 
 
@@ -4781,13 +4982,22 @@ def score_candidate(c, now=None):
     return c
 
 
+def _has_other_links(st) -> bool:
+    """True when another directory entry shares this file's data: a hardlink,
+    typically the copy a download client is still seeding. Deleting this name
+    then frees no space at all, so a run that counted its size as freed would
+    see free space stay put and go on deleting the next title, and the next."""
+    return int(getattr(st, "st_nlink", 1) or 1) > 1
+
+
 def _hard_filter_reason(*, protected, favorite, imdb_rating, imdb_votes,
-                        added_at, play_count, last_played, now=None):
+                        added_at, play_count, last_played, now=None,
+                        hardlinked=False):
     """The hard-exclusion ladder — the deletion filters that are a pure function
     of a movie's stored facts — shared by the full scan (build_candidates) and the
     config-save reconcile so the two can never disagree on what is eligible.
 
-    Returns the stats-key reason a movie is EXCLUDED ("protected",
+    Returns the stats-key reason a movie is EXCLUDED ("protected", "hardlinked",
     "jellyfin_favorite", "no_imdb_data", "high_rated", "recently_added",
     "unplayed"), or None if it survives to scoring. Order matches build_candidates.
     NOT covered here (each caller handles them, since they need the raw row or the
@@ -4801,6 +5011,8 @@ def _hard_filter_reason(*, protected, favorite, imdb_rating, imdb_votes,
         return "movie_cleanup_off"
     if protected:
         return "protected"
+    if hardlinked:
+        return "hardlinked"
     if PROTECT_JELLYFIN_FAVORITES and favorite:
         return "jellyfin_favorite"
     # The rung decisions the TV season ladder also makes live in shared.py;
@@ -4949,8 +5161,13 @@ def _merge_candidates_by_path(candidates: list) -> tuple[list, int]:
             for field in ("resolution",):
                 if not existing.get(field) and c.get(field):
                     existing[field] = c[field]
+            # The codec travels with the bitrate it describes; a kbps figure
+            # read against another file's codec would misjudge its quality.
             if parse_int(c.get("bitrate"), 0) > parse_int(existing.get("bitrate"), 0):
                 existing["bitrate"] = c["bitrate"]
+                existing["video_codec"] = c.get("video_codec") or existing.get("video_codec")
+            elif not existing.get("video_codec") and c.get("video_codec"):
+                existing["video_codec"] = c["video_codec"]
             # Preserve the Radarr section_id and TMDB ID across merges
             if str(c.get("section_id")) == str(RADARR_OVERSEERR_SECTION_ID):
                 existing["section_id"] = RADARR_OVERSEERR_SECTION_ID
@@ -5008,8 +5225,9 @@ def _log_scoring_settings() -> None:
     log(f"Retention scoring active — balance={SCORE_BALANCE:.0f} "
         f"(history {HISTORY_WEIGHT:.0%} / imdb {QUALITY_WEIGHT:.0%}) | "
         f"grace={GRACE_PERIOD_DAYS}d | "
-        + (f"file size optimization on ({NEAR_TIE_PTS:g}-pt near-tie window): optimized picks "
-           "inside the tied group where the space target lands; same-movie copies lowest-quality first"
+        + (f"file size optimization on ({NEAR_TIE_PTS:g}-pt near-tie window, quality bias "
+           f"{QUALITY_BIAS:g}/100): optimized picks inside the tied group where the space "
+           "target lands; same-movie copies lowest-quality first"
            if NEAR_TIE_PTS else
            "file size optimization off: strict score order throughout"))
     if SKIP_UNPLAYED_MOVIES:
@@ -5068,6 +5286,7 @@ def build_candidates():
         "symlink": 0,
         "outside_monitored_dirs": 0,
         "protected": 0,
+        "hardlinked": 0,
         "identity_mismatch": 0,
         "movie_cleanup_off": 0,
         "jellyfin_favorite": 0,
@@ -5328,10 +5547,13 @@ def build_candidates():
         # overwritten after the dedup pass with their merged play stats.
         _snap_imdb = imdb_ratings.get(imdb_id) if imdb_id else None
         try:
-            _snap_size = file_path.stat().st_size
+            _snap_st = file_path.stat()
+            _snap_size = _snap_st.st_size
+            _snap_linked = _has_other_links(_snap_st)
             _snap_key = str(file_path.resolve())
         except OSError:
             _snap_size = 0
+            _snap_linked = False
             _snap_key = resolved_path
         _snapshot_by_path[_snap_key] = _snapshot_entry(
             title, item.get("year"),
@@ -5342,7 +5564,9 @@ def build_candidates():
             protected=protected, favorite=jf_favorite,
             source_id=rating_key, jf_source_id=item.get("_jf_source_id"),
             tmdb_id=tmdb_id, section_id=section_id,
-            path=_snap_key)
+            path=_snap_key, resolution=item.get("video_resolution"),
+            bitrate=item.get("bitrate"), video_codec=item.get("video_codec"),
+            hardlinked=_snap_linked)
 
         if protected:
             stats["protected"] += 1
@@ -5385,10 +5609,15 @@ def build_candidates():
         reason = _hard_filter_reason(
             protected=False, favorite=jf_favorite,
             imdb_rating=imdb_rating, imdb_votes=imdb_votes,
-            added_at=added_at, play_count=play_count, last_played=last_played)
+            added_at=added_at, play_count=play_count, last_played=last_played,
+            hardlinked=_snap_linked)
         if reason:
             stats[reason] += 1
-            if reason == "jellyfin_favorite":
+            if reason == "hardlinked":
+                log(f"SKIP hardlinked | title={title} | another file on the disk shares "
+                    f"its data (often a download still seeding), so deleting it would "
+                    f"free no space | path={file_path}")
+            elif reason == "jellyfin_favorite":
                 log(f"SKIP jellyfin_favorite | title={title} | path={file_path}")
             elif reason == "no_imdb_data":
                 log(f"SKIP no_imdb_data | title={title} | imdb_id={imdb_id or '(unresolved)'} | path={file_path}")
@@ -5434,6 +5663,7 @@ def build_candidates():
             "distinct_users": distinct_users,
             "resolution": item.get("video_resolution"),
             "bitrate": parse_int(item.get("bitrate"), 0),
+            "video_codec": item.get("video_codec") or None,
             "file_size": file_size,
         })
 
@@ -5475,6 +5705,7 @@ def build_candidates():
         "Candidate stats: "
         f"eligible={stats['eligible']} | "
         f"protected={stats['protected']} | "
+        f"hardlinked={stats['hardlinked']} | "
         f"identity_mismatch={stats['identity_mismatch']} | "
         f"symlink={stats['symlink']} | "
         f"jellyfin_favorite={stats['jellyfin_favorite']} | "
@@ -5510,11 +5741,14 @@ def build_candidates():
             c["added_at"], c["file_size"],
             protected=bool(_prev.get("protected")),
             favorite=bool(_prev.get("favorite")),
+            hardlinked=bool(_prev.get("hardlinked")),
             source_id=c.get("rating_key") or _prev.get("source_id"),
             jf_source_id=c.get("_jf_source_id") or _prev.get("jf_source_id"),
             tmdb_id=c.get("tmdb_id") or _prev.get("tmdb_id"),
             section_id=c.get("section_id") or _prev.get("section_id"),
-            path=_key)
+            path=_key, resolution=c.get("resolution"), bitrate=c.get("bitrate"),
+            video_codec=c.get("video_codec"))
+    _guard_watch_history(_snapshot_by_path)
     _write_library_snapshot(list(_snapshot_by_path.values()))
     log(f"Library snapshot written: {len(_snapshot_by_path)} movie(s) for the Filtering & Scoring page.")
 
@@ -5531,20 +5765,6 @@ def score_and_rank_candidates(candidates):
 
     # DeletionPriority: RetentionScore ASCENDING; strict score order (the
     # near-tie window only reorders at deletion time, in _pop_next_deletion).
-    def _resolution_height(value):
-        """Vertical resolution as an integer for quality comparison; unknown
-        values rank lowest (0) and defer to the bitrate/size fallbacks."""
-        s = str(value or "").strip().lower().rstrip("pi")
-        if not s:
-            return 0
-        aliases = {"4k": 2160, "8k": 4320, "uhd": 2160, "hd": 720, "sd": 480}
-        if s in aliases:
-            return aliases[s]
-        try:
-            return max(0, int(float(s)))
-        except (TypeError, ValueError):
-            return 0
-
     def _duplicate_copy_rank(c):
         """Delete-first order among near-tied same-movie copies: lowest
         quality first (resolution → bitrate → file size), then the copy
@@ -6121,8 +6341,8 @@ def _candidate_from_snapshot_row(row, key_by_resolved=None):
     back to the 2-dp size_gb for a row missing them. The path is mapped back to the
     key the existing queue marked the movie under, so write_plan_to_queue keeps its
     delay clock even when the snapshot stored a resolved path and the queue an
-    unresolved one. resolution/bitrate aren't stored, so near-tied same-movie copies
-    order by size/section/added instead — a rescan restores full ordering."""
+    unresolved one. Resolution, bitrate and codec come back from the snapshot, so
+    the Quality bias and same-movie copy ordering rank files as the scan did."""
     snap_path = row.get("path") or ""
     queue_key = (key_by_resolved or {}).get(snap_path, snap_path)
     size_bytes = parse_int(row.get("size_bytes"), 0)
@@ -6144,8 +6364,9 @@ def _candidate_from_snapshot_row(row, key_by_resolved=None):
         "last_played": parse_int(row.get("last_played"), 0),
         "added_at": parse_int(row.get("added_at"), 0),
         "distinct_users": parse_int(row.get("users"), 0),
-        "resolution": None,
-        "bitrate": 0,
+        "resolution": row.get("resolution"),
+        "bitrate": parse_int(row.get("bitrate"), 0),
+        "video_codec": row.get("video_codec"),
         "file_size": size_bytes,
     }
 
@@ -6291,7 +6512,8 @@ def reconcile_from_snapshot(trigger="config change", *, refetch_protection=False
                 imdb_rating=row.get("rating"), imdb_votes=row.get("votes"),
                 added_at=parse_int(row.get("added_at"), 0),
                 play_count=parse_int(row.get("plays"), 0),
-                last_played=parse_int(row.get("last_played"), 0), now=now):
+                last_played=parse_int(row.get("last_played"), 0), now=now,
+                hardlinked=bool(row.get("hardlinked"))):
             continue
         candidates.append(_candidate_from_snapshot_row(row, key_by_resolved))
 
@@ -6578,6 +6800,7 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
     # entries, never silently shorting the emergency.
     work = []          # (key, Path, size_bytes, entry)
     dead = []          # marks whose file is already gone; dropped from the queue
+    linked = []        # marks whose file is hardlinked: deleting frees nothing
     unmounted = 0      # marks whose branch is offline; left alone, not "gone"
     gone_snapshot: set = set()   # gone files, deleted here or vanished; pruned from the snapshot too
     covered = 0
@@ -6620,7 +6843,7 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
             log(f"Fast path: sparing (watched since marked, or unverifiable): {entry.get('title') or key}")
             continue
         try:
-            size = p.stat().st_size
+            _st = p.stat()
         except FileNotFoundError:
             # Vanished between the exists() check and stat(); a dead mark only if
             # its branch is still mounted, same reason as above.
@@ -6628,6 +6851,15 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
                 dead.append(key)
             continue
         except OSError:
+            continue
+        size = _st.st_size
+        if _has_other_links(_st):
+            # Deleting it would free nothing (another name shares the data), so
+            # it can never cover the deficit. Drop the mark, as the next full
+            # scan would: the movie stays in the library.
+            linked.append(key)
+            log(f"Fast path: skipping and unmarking (hardlinked — deleting it would "
+                f"free no space): {entry.get('title') or key}")
             continue
         # The LOCAL stat is the size authority: a file replaced since the plan
         # (a quality upgrade) keeps its place in score order, but its fresh
@@ -6651,12 +6883,16 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
         gone_snapshot.update(dead)
         log(f"Fast path: dropped {len(dead)} marked movie(s) whose file was already "
             "gone from the queue.")
+    # Hardlinked marks leave the queue too, but the file is still there, so its
+    # snapshot row stays (the next scan files it under 'hardlinked').
+    for key in linked:
+        store.pop(key, None)
     if unmounted:
         log(f"Fast path: left {unmounted} marked movie(s) queued whose library branch is "
             "not mounted — they are not gone, the storage is. Coverage may fall short, "
             "which routes this run to the full scan.")
     if covered < to_free_bytes:
-        if dead or sizes_refreshed:
+        if dead or linked or sizes_refreshed:
             save_pending(store, snapshot_delete_paths=gone_snapshot)
         log(f"Fast path unavailable: after sparing {spared_watched} since-watched/unverifiable "
             f"movie(s) the marked queue covers only {bytes_to_gb(covered):.1f} GB of the "
@@ -6698,7 +6934,7 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
     # see the fuller note on the same sort above.
     pend = [{"retention_score": float(entry.get("score") or 0.0),
              "file_size": size, "title": str(entry.get("title") or p.name),
-             "_key": key, "_path": p, "_entry": entry}
+             "_key": key, "_path": p, "_entry": entry, **_entry_quality(entry)}
             for key, p, size, entry in work]
     pend.sort(key=lambda c: c["retention_score"])
     tie_group = []
@@ -6917,8 +7153,13 @@ def _debug_cleanup_delete_preview(to_free_bytes):
             log(f"Would spare (watched since marked, or unverifiable): {entry.get('title') or key}")
             continue
         try:
-            size = p.stat().st_size
+            _st = p.stat()
         except OSError:
+            continue
+        size = _st.st_size
+        if _has_other_links(_st):
+            log(f"Would skip (hardlinked — deleting it would free no space; "
+                f"dropped from queue): {entry.get('title') or key}")
             continue
         # Mirror the real fast path: a file replaced since the plan stays in
         # line at its FRESH size (the local stat is the truth); the preview
@@ -6930,7 +7171,7 @@ def _debug_cleanup_delete_preview(to_free_bytes):
                 f"since it was planned): {entry.get('title') or key}")
         pend.append({"retention_score": float(entry.get("score") or 0.0),
                      "file_size": size, "title": str(entry.get("title") or p.name),
-                     "_path": p, "_entry": entry})
+                     "_path": p, "_entry": entry, **_entry_quality(entry)})
 
     # Select WHICH to delete with the SAME File size optimization the real fast
     # path uses (_pop_next_deletion), against the live remaining target, and log
@@ -7193,7 +7434,8 @@ def log_run_context(*, run_mode, is_sim, used_gb, free_gb, total_gb, library_gb,
     cap = f"{MAX_LIBRARY_GB} GB" if MAX_LIBRARY_GB is not None else "off"
     log(f"Targets: headroom {hd} | redline {rl} | library cap {cap} | "
         f"delete-delay {DELETE_DELAY_DAYS} day(s)")
-    _fso = f"on (near-tie window ±{NEAR_TIE_PTS} score pts)" if NEAR_TIE_PTS else "off (strict worst-score order)"
+    _fso = (f"on (near-tie window ±{NEAR_TIE_PTS} score pts, quality bias {QUALITY_BIAS:g}/100)"
+            if NEAR_TIE_PTS else "off (strict worst-score order)")
     log(f"Selection: worst retention score first | file-size optimization {_fso}")
 
     lib = f"{library_gb:.1f} GB" if library_gb is not None else "unavailable (disk read failed)"
@@ -8054,6 +8296,9 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
     # scan time, when every one of these files still existed, so their rows are
     # phantoms: each queue save below prunes them from it in the same write.
     _gone_keys: set = set()
+    # Hardlinked since the scan: still on disk (so its snapshot row stays), but
+    # deleting it frees nothing, so it leaves the queue rather than wait in it.
+    _linked_keys: set = set()
     now_ts = time.time()
     emit_progress(phase="deleting", trigger=trigger, target_bytes=to_free_bytes,
                   deleted=0, bytes_freed=0, current_title="",
@@ -8097,11 +8342,21 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
             emit_progress(phase="deleting", current_title=candidate["title"],
                           deleted=deleted_count, bytes_freed=bytes_freed, target_bytes=to_free_bytes)
             try:
-                size_before = candidate["path"].stat().st_size if candidate["path"].exists() else 0
+                _st = candidate["path"].stat() if candidate["path"].exists() else None
             except OSError as e:
                 log(f"WARN: could not stat {candidate['path']} ({e}); skipping this candidate.")
                 continue
+            size_before = _st.st_size if _st is not None else 0
             key = str(candidate["path"])
+            if _st is not None and _has_other_links(_st):
+                # Hardlinked since the scan looked: deleting it frees nothing, so
+                # neither mark nor delete it, and don't count it toward the target.
+                log(f"SKIP hardlinked | {candidate['title']} | deleting it would free "
+                    f"no space | path={key}")
+                _linked_keys.add(key)
+                if mark_store.pop(key, None) is not None:
+                    mark_store_dirty = True
+                continue
             if use_delay:
                 entry = mark_store.get(key)
                 # An eligible queue entry (marked_at None) has never been
@@ -8194,7 +8449,7 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
         q: dict = {}
         for c in candidates:
             k = str(c["path"])
-            if k in _gone_keys:
+            if k in _gone_keys or k in _linked_keys:
                 continue
             e = kept_marks.get(k)
             if e is None:

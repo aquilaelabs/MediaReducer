@@ -27,14 +27,20 @@ const grab = (re, name) => {
   if (!m) throw new Error('missing ' + name + ' — has explorer.js been restructured?');
   return m[0];
 };
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const gcfg = () => { throw new Error('a case reached gcfg — pass its bias'); };
 eval(grab(/function keyLess\(a,b\)\{[\s\S]*?\n\}/, 'keyLess'));
-eval(grab(/function pickFromTieGroup\(group,remainingGb\)\{[\s\S]*?\n\}/, 'pickFromTieGroup'));
+eval(grab(/const CODEC_EFFICIENCY=\{[\s\S]*?\n\};/, 'CODEC_EFFICIENCY').replace('const ', 'var '));
+eval(grab(/function resolutionHeight\(v\)\{[\s\S]*?\n\}/, 'resolutionHeight'));
+eval(grab(/function qualityKey\(c\)\{[\s\S]*?\n\}/, 'qualityKey'));
+eval(grab(/function tieGroupOrder\(group,remainingGb,bias\)\{[\s\S]*?\n\}/, 'tieGroupOrder'));
+eval(grab(/function pickFromTieGroup\(group,remainingGb,bias\)\{[\s\S]*?\n\}/, 'pickFromTieGroup'));
 
 let fails = 0;
 for (const c of cases) {
   // pickFromTieGroup splices its choice out, so hand it a fresh copy.
   const group = c.group.map(m => ({ ...m }));
-  const got = pickFromTieGroup(group, c.remainingGb);
+  const got = pickFromTieGroup(group, c.remainingGb, c.bias);
   const name = got && got.title;
   if (name !== c.picked) {
     console.log(`FAIL ${c.name}: preview picks ${JSON.stringify(name)}, `

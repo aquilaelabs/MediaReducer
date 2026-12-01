@@ -34,6 +34,8 @@ SAFE = {
     "_empty", "_other", "_other_n",
     # The wrong-library tripwire's sample counts — numbers, never titles.
     "size_mismatch", "verified + size_mismatch",
+    # The watch-history guard's counts of watched movies, before and now.
+    "before", "now",
 }
 # …and the ones that DO, which must be declared.
 NAME_BEARING = {"unmatched[0]", "_names"}

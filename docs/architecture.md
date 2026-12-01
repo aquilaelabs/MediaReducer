@@ -1,7 +1,7 @@
 # Architecture
 
 A contributor's map of how MediaReducer fits together. For install/usage see
-[README.md](README.md); this doc is about the code.
+[the README](../README.md) and the rest of [docs/](README.md); this doc is about the code.
 
 ## The big picture
 
