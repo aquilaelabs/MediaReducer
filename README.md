@@ -2,657 +2,78 @@
 
 > [!WARNING]
 > **This is early, experimental software, and its whole job is deleting files.**
-> Assume something will eventually go wrong: keep backups, lean on Simulate,
-> and don't point it at media you can't stand to lose. There is no recycle bin.
+> Keep backups, lean on Simulate, and don't point it at media you can't stand
+> to lose. There is no recycle bin.
 
-MediaReducer is a Dockerized web app for keeping a large media library under
-control. It reads your library from Plex/Tautulli, Jellyfin, or both, scores
-every movie and TV season by watch history and IMDb rating, and deletes the
-lowest-value ones first when your storage thresholds are crossed.
+MediaReducer keeps a media library inside the space you give it. It reads your
+library from Plex (through Tautulli), Jellyfin, or both, scores every movie and
+TV season by watch history and IMDb rating, and deletes the lowest-value ones
+first when your storage thresholds are crossed.
 
-It is built for one situation: a NAS where the media is secondary. The backups,
-photos and documents come first, the library lives in the leftover space, and
-when that runs out MediaReducer guesses what you are least likely to miss. If
-you want fine-grained rule-based control instead, you probably want
-[Maintainerr](https://github.com/jorenn92/Maintainerr).
-
-> **Do not expose the web UI to the internet.** There is no login, so anyone who
-> reaches it can reconfigure MediaReducer and delete your media. Keep it on your
-> LAN and use a VPN from outside. If you already reverse-proxy it,
-> `MEDIAREDUCER_TRUSTED_HOSTS` lets that domain past the DNS-rebinding guard —
-> that is not a login, so put authentication in front of the proxy yourself.
-
-[Requirements](#requirements) · [How paths are matched](#how-paths-are-matched)
-· [Install](#install) · [Outside Docker](#running-outside-docker) ·
-[Setup](#first-time-setup) · [Filtering & Scoring](#filtering--scoring) ·
-[Dashboard](#dashboard) · [Run modes](#run-modes) · [TV cleanup](#tv-cleanup) ·
-[Notifications](#notifications) · [Safety rules](#safety-rules) ·
-[Command line](#command-line) · [Files](#persistent-files) ·
-[Troubleshooting](#troubleshooting)
+It is built for a NAS where the media is secondary: the backups and documents
+come first, the library lives in the leftover space, and when that runs out
+MediaReducer picks what you are least likely to miss. For fine-grained,
+rule-based control, [Maintainerr](https://github.com/jorenn92/Maintainerr) is
+probably a better fit.
 
 ![The dashboard after a Simulate: storage and cleanup-target cards, and the run stepper with its dry-run result](docs/screenshots/dashboard.png)
 
-## Requirements
+## What it does
 
-- Docker Compose (or Unraid's Compose Manager).
-- A media library mounted into the container at `/library`.
-- Plex with Tautulli, Jellyfin, or both. Plex mode requires Tautulli; a Plex
-  URL + token additionally unlock protected Plex collections. Jellyfin mode
-  requires a Jellyfin URL + API key.
-- Internet access from the container for the IMDb ratings dataset.
-- Radarr and Sonarr are optional.
+- **One deletion order** for movies and whole TV seasons, scored 0–100 from how
+  often, how recently and by how many people something was watched, plus its
+  IMDb rating.
+- **Three triggers:** a free-space Headroom target, a Redline emergency floor,
+  and a Library Size Cap, with an optional delay before a marked title goes.
+- **Simulate first:** every run can be previewed, and Automatic Cleanup can't be
+  turned on until a Simulate has shown you the plan.
+- **Exclusions, not score penalties:** protected collections, Jellyfin
+  favorites, a grace period for new additions, an IMDb rating cutoff and
+  unplayed titles can each be kept out entirely, and anything it can't identify
+  for certain is always skipped.
+- **Optional Radarr and Sonarr cleanup**, so what it deletes isn't downloaded
+  again, and **notifications** through Apprise.
 
-## How paths are matched
+> **Do not expose the web UI to the internet.** There is no login: anyone who
+> reaches it can reconfigure MediaReducer and delete your media. Keep it on
+> your LAN and use a VPN from outside. Behind a reverse proxy, see
+> [Safety rules](docs/safety.md).
 
-MediaReducer deletes from its own `/library` mount, and your media servers see
-the same files under different paths. Movies are matched by **fingerprint** —
-the movie's folder name + file name, with the server's byte count
-disambiguating same-named copies — so mount prefixes never need to line up:
-
-```text
-MediaReducer: /library/movies/Bob (2020)/Bob.mkv
-Plex:         /data/movies/Bob (2020)/Bob.mkv        ✓ same folder + file name
-Jellyfin:     /media/x/films/Bob (2020)/Bob.mkv      ✓ same folder + file name
-```
-
-What must agree is the folder and file name. A server that sees a bare file with
-no movie folder (`/downloads/Bob.mkv`) can only match through a unique
-(file name, size) hit; a bare name alone never matches, since that could be a
-different film. TV series match at folder grain — the series folder name under a
-monitored path. A series folder name found under **two** monitored paths is
-ambiguous and is skipped rather than guessed at.
-
-**The file on disk is the size authority.** A file whose bytes differ from the
-server's count — usually a quality upgrade the server hasn't rescanned — still
-matches, and plans, deletions and history all carry the on-disk bytes.
-
-When **most** sampled files disagree in size, that looks like the wrong library
-(a stale backup mounted at `/library`) and is treated as an error: the
-configuration check fails and a run's pre-check aborts before anything is
-scored. **Check for Errors**, and saving your monitored paths, both re-run the
-whole check against the current disk.
-
-## Install
+## Quick start
 
 ```bash
 git clone https://github.com/aquilaelabs/MediaReducer.git /mnt/user/appdata/mediareducer
 cd /mnt/user/appdata/mediareducer
-cp .env.example .env
+cp .env.example .env          # set PLEX_LIBRARY_PATH to the folder holding your media
+docker compose up -d --build  # then open http://your-server-ip:7474
 ```
 
-```env
-PLEX_LIBRARY_PATH=/mnt/user/media
-TAUTULLI_APPDATA=/mnt/user/appdata/tautulli
-RADARR_APPDATA=/mnt/user/appdata/radarr
-SONARR_APPDATA=/mnt/user/appdata/sonarr
-MEDIAREDUCER_DATA=/mnt/user/appdata/mediareducer/config
-WEBUI_PORT=7474
-```
-
-`PLEX_LIBRARY_PATH` is the root folder containing your media folders: if your
-movies are at `/mnt/user/media/Movies`, set it to `/mnt/user/media` and add
-`Movies` as a monitored path in the UI. `WEBUI_PORT` moves only the host side;
-the container keeps serving on 7474, so its health check is unaffected.
-
-```bash
-docker compose up -d --build      # then open http://your-server-ip:7474
-```
-
-### Volumes
-
-| Container path | Required | Purpose |
-| --- | --- | --- |
-| `/library` | **yes** | Media files MediaReducer may scan and delete from. Must be writable. |
-| `/config` | **yes** | Config, logs, cache, IMDb data, deletion history. |
-| `/tautulli` | no | Lets **Auto Detect** read the Tautulli API key *and* the Plex token/URL from `config.ini`. |
-| `/radarr` | no | Lets **Auto Detect** read the Radarr API key from `config.xml`. |
-| `/sonarr` | no | Same, for Sonarr. |
-
-The appdata mounts are a setup convenience only — everything after Auto Detect
-goes over HTTP, so you can skip them and type the keys in yourself. There is no
-Jellyfin mount because Jellyfin issues API keys from its dashboard and stores
-none on disk. Every URL field defaults to its service's documented port (8181
-Tautulli, 32400 Plex, 8096 Jellyfin, 7878 Radarr, 8989 Sonarr); ports are never
-read from appdata, so enter the URL yourself for a non-standard one.
-
-Whatever is at `/library` is what MediaReducer *can* delete; monitored paths are
-a setting on top of that. To put a folder beyond reach, mount it read-only at
-the matching spot underneath — `/mnt/user/media/Music` → `/library/Music:ro`.
-Add it alongside the `/library` mount, never instead of it: free space is
-measured on `/library` itself, so subfolder mounts alone would read the
-container's own layer rather than the array.
-
-### Container user & health
-
-The container runs as root, which works on any host. Set `PUID`/`PGID` in the
-compose file to run as a specific user instead — that user needs write access to
-your media files and `/config`. On Unraid that is usually `PUID=99` / `PGID=100`;
-elsewhere use `id -u` / `id -g`. The image has a health check, so `docker ps`
-shows `healthy` rather than just `running`.
-
-## Running outside Docker
-
-MediaReducer is `app.py` (web UI) and `engine.py` (worker). Run `python3 app.py`
-and it serves on 7474 — the same URL either way. Each path can point anywhere:
-
-| Variable | Default | Points at |
-| --- | --- | --- |
-| `MEDIAREDUCER_LIBRARY` | `/library` | Your media library — the only place it can delete from. |
-| `MEDIAREDUCER_CONFIG` | `/config/config.json` | Where config and state are written. |
-| `MEDIAREDUCER_TAUTULLI_APPDATA` | `/tautulli` | Auto Detect only. |
-| `MEDIAREDUCER_RADARR_APPDATA` | `/radarr` | Auto Detect only. |
-| `MEDIAREDUCER_SONARR_APPDATA` | `/sonarr` | Auto Detect only. |
-| `MEDIAREDUCER_PORT` | `7474` | Port to listen on. |
-
-```bash
-MEDIAREDUCER_LIBRARY=/mnt/tank/media \
-MEDIAREDUCER_CONFIG=~/.mediareducer/config.json \
-python3 app.py
-```
-
-The library path stays the deletion boundary wherever you put it.
-
-## First-time setup
-
-On first launch the UI shows a welcome guide; reopen it any time with **?** in
-the header. Work down the Configuration tab.
-
-Everything the page locks, greys or explains describes your **saved** settings,
-not the form in front of you — a section unlocks and a mode becomes selectable
-when a save makes it true. The threshold calculators are the exception: they
-follow what you type, because they decide nothing.
-
-![The Configuration tab: Scheduler Mode expanded, with the other sections collapsed below it](docs/screenshots/configuration.png)
-
-### 1. Scheduler Mode
-
-A fresh install starts **Paused** with the other modes ghosted. Monitor Only
-unlocks once you connect a media server, add a monitored path, arm a space
-threshold and run **Simulate**, then switches on by itself.
-
-- **Paused** — no scheduled activity. Storage numbers still refresh and
-  Dashboard runs still work.
-- **Monitor Only** — never deletes on its own. A 15-minute refresh keeps the
-  marked queue and library size current; a daily Simulate keeps the plan fresh.
-- **Automatic Cleanup** — deletes on schedule. Locked until setup is complete,
-  the health check passes, and at least one media type is allowed in
-  [Cleanup Scope](#cleanup-scope).
-
-Restarts keep Paused and Monitor Only. Automatic Cleanup drops back to Monitor
-Only, since a restart is usually an upgrade or a crash and the plan on disk may
-no longer describe the library. Clear **Set to Monitor Only at startup** to have
-it come back armed — though a missing or badly out-of-date library database
-still demotes, which is the point of the demote.
-
-### 2. Connections
-
-Pick Plex, Jellyfin, or both if they point at the same files. **Auto Detect API
-Keys** fills what it can from the mounted appdata. URL fields can stay blank —
-MediaReducer assumes your server's address on its standard port. The API key is
-the on/off switch for each service, so leaving an optional one blank keeps it
-off.
-
-**Check for Errors** confirms every API answers and that server paths match real
-files under `/library`. When something fails the Configuration tab turns red and
-jumps you to the bad fields.
-
-### 3. Media Library Paths
-
-Add the `/library` folders MediaReducer may manage — the deletion allow-list for
-movies and TV alike:
-
-```text
-Movies
-TV Shows
-Kids Movies
-```
-
-An empty list means it manages nothing, and run controls stay locked. Within
-those folders it handles the video formats both Plex and Jellyfin support
-(`.mkv .mp4 .m4v .avi .mov .wmv .ts .m2ts .mts .webm .mpg .mpeg .m2v .flv .3gp
-.3g2 .asf .divx .ogm .ogv`). Everything else — subtitles, artwork,
-disc-structure rips — is never counted or deleted. Change the set with
-`mediareducer config set MOVIE_EXTENSIONS=…`, then run a fresh Simulate.
-
-With Plex or Jellyfin connected this section also offers protected collection
-pickers; selected collections are always skipped.
-
-Two optional integrations live here, **both off by default** — reaching into
-another app's state is opt-in:
-
-- **Optional Radarr cleanup** removes a deleted movie from Radarr so it is not
-  re-downloaded. It never asks Radarr to delete files.
-- **Optional Sonarr cleanup** unmonitors a season in Sonarr *before* the files
-  go. Left off, seasons still delete, and Sonarr re-downloads any that stay
-  monitored.
-
-### 4. Space Thresholds
-
-Unlocks after a monitored path is saved. Each threshold states the figure it
-needs to reach and how far away it is, against your real storage, as you type.
-
-- **Headroom target** — cleanup runs when free space drops below this, and frees
-  back up to it.
-- **Redline emergency floor** — optional. Below it, cleanup runs immediately and
-  frees just enough to get back above. Must sit below the Headroom target.
-  Movies only; Redline never deletes TV.
-- **Library Size Cap** — optional cap on the measured size of everything under
-  your monitored paths, movies and TV together. The daily cleanup trims the
-  whole pool back under it.
-- **Deletion delay** — whole days a mark waits before a daily cleanup deletes
-  it. Redline and manual runs skip the wait. Each mark keeps the delay it was
-  made under; **Reset marked delays** moves existing ones to a new value.
-
-Anything that could delete more than you expect opens a dialog spelling out the
-consequence first.
-
-**Every threshold can be off at once**, which is how a fresh install ships:
-nothing to enforce, so Monitor Only and Automatic Cleanup stay unavailable. With
-only a Redline floor, Redline becomes the only thing that ever deletes and the
-deletion delay is retired. With only a Library Size Cap, the daily schedule and
-delay apply without a free-space target.
-
-### 5. Notifications
-
-Optional outbound alerts — see [Notifications](#notifications).
-
-### 6. Advanced
-
-IMDb dataset settings, display/time settings, log retention, cache tools, the
-headroom safety cap, **Force stop**, **Debug mode** and **Reset MediaReducer**.
-
-Two appearance settings live here too, stored **per browser** in cookies rather
-than in the config, so your phone and your desktop can differ:
-
-- **Reduce visual effects** — no animations, transitions or background blur.
-- **Disable background blur** — the frosted glass on its own. Worth turning off
-  if scrolling feels slow; it starts off on Firefox for Android, where it costs
-  the most.
-
-## Filtering & Scoring
-
-Every rule deciding *what* can be deleted and *in what order*, previewed live
-against your full library. Four collapsible categories; a category holding a
-field that needs attention shows a red **!** on its header.
-
-![The Filtering & Scoring tab: cleanup scope, the single-movie score explorer, and the full library scored in deletion order](docs/screenshots/filtering-scoring.png)
-
-### Cleanup Scope
-
-Two per-type switches, **Movies** and **TV shows**, both off by default.
-Deleting files is opt-in: a fresh install scans, scores and shows you
-everything, and deletes nothing until you say which types it may touch. A type
-switched off is still scanned and scored — it just never becomes eligible. TV
-is also the master switch for [TV cleanup](#tv-cleanup).
-
-With both off there is nothing to delete, so Automatic Cleanup cannot be
-selected, though Simulate still previews what cleanup would do. Turning both off
-while Automatic Cleanup is armed drops the scheduler to Monitor Only and says
-why on the Dashboard.
-
-### Scoring & Ordering
-
-One scale for the whole pool: every eligible movie and season scores 0–100,
-higher means keep, lowest deletes first. The score blends:
-
-- **Watch history** — how often played, how recently, by how many people. A
-  never-watched title still gets credit for being recently added, and **Max
-  staleness** sets how long until it counts as fully stale.
-- **IMDb rating** — weighted by how many votes back it. A season reads its
-  show's rating.
-
-The dial starts even. Little play history: lean on IMDb. Plenty: lean on watch
-history. **File size optimization** (on by default) breaks near-ties by deleting
-bigger files first, so you lose the fewest titles, and picks the lower-quality
-copy of a duplicated movie. **Quality bias** (off by default) leans that choice
-toward the lowest-quality files instead — resolution first, then bitrate allowing
-for the codec — even when that costs more titles. It only reorders titles whose
-scores already tie.
-
-### Eligibility Filters
-
-Applied before scoring — movies per title, TV per season, judged on the show's
-facts where noted:
-
-- **Minimum age (grace period)** — added within this many days is skipped; a new
-  show holds back all its seasons.
-- **Don't delete unplayed titles** — optional. Skips movies with no play history
-  and a show's never-watched seasons.
-- **Maximum IMDb rating** — optional. Nothing rated above the cutoff is deleted,
-  including any season of a show rated above it.
-- **Jellyfin favorites** — optional. A favorited show holds back all its
-  seasons. Jellyfin only; Plex has no favorites.
-- **No IMDb data** — always on while IMDb has weight. Without a rating or votes
-  there is not enough to judge on.
-
-Protected collections also apply, and are set on the Configuration tab.
-
-### TV Show Scoring
-
-- **Season eligibility** — which seasons may delete: **only the oldest**
-  (default), **any except the newest** (most recently *added*, which may not be
-  the highest-numbered), or **all**. The latest season on disk is always held
-  back unless the server says the show has ended.
-- **Season episode cap** (default 50) — a season with more episodes than this is
-  held back whatever it scores. Anime that never re-numbers, long-running
-  dailies and flattened folders all present a whole show as one season, where
-  deleting "a season" deletes the lot; ordinary seasons top out around 26, so
-  the default leaves room. A season whose episode count is unknown is judged by
-  the other rules. **0** turns the cap off.
-- **TV show watch weight** (100–200%) — converts season plays to movie-watch
-  equivalents: plays ÷ episodes × this weight. At 100%, playing a full season
-  once counts like one movie watch; at 200%, two.
-- **All-season watch boost** (0–25 points) — every watched episode lifts *every*
-  season of that show, growing as more is watched. This is what lifts a watched
-  show's untouched seasons above the seasons of shows nobody watches. 0 turns it
-  off.
-
-### Library table
-
-Your entire library as of the last run, scored with the settings on screen —
-empty until your first Simulate. Each row shows its breakdown, and a filtered
-row says which rule filtered it. The **#** column is the real deletion order;
-type an **Over headroom calculator** target and it reorders live across the
-whole library. Sliders below let you dial up a hypothetical movie and watch its
-score react.
-
-## Dashboard
-
-- **Storage** — free, used, and monitored library size, with ↻ to refresh.
-- **Cleanup Targets** — configured headroom and cap; a breached target shows the
-  ~GB a run would free.
-- **Last Run** — outcome, trigger, current mode.
-- **Run Controls** — Simulate, one-time Cleanup (confirms first, naming the ~GB),
-  and Stop.
-- **Detailed log** — streams the active or most recent run. Every log opens with
-  a **RUN CONTEXT** block (mode, targets, disk and library size, which target is
-  breached) — read that first when a run surprises you.
-- **Marked & Eligible Deletions** — the standing plan: how many are marked, and
-  how many are eligible behind them. Movies and seasons in one list.
-- **Deleted history** — every real deletion and why it was picked. Erasable.
-
-Buttons disable while setup is incomplete, a selected API is unhealthy, or a run
-is active. Cleanup also ghosts while every space limit is satisfied. The tooltip
-always says which.
-
-The stepper and the log share five steps: **Checking**, **Reading library**,
-**Scoring**, **Simulating**/**Deleting**, **Done**. Each prints how long it took,
-and a step a run doesn't perform is greyed rather than ticked. A red × means the
-dashboard says what failed and what to do; the log carries the same words on
-`ABORT:`, the technical detail on `ABORT detail:`, and the stage on
-`ABORT stage:`. Quote that stage name when reporting a problem.
-
-## Run modes
-
-**Simulate** scans, scores and logs exactly what would be deleted, deleting
-nothing. It also writes the plan Cleanups work from: the whole eligible list in
-deletion order, with only the entries needed to meet your targets **marked**.
-
-**Cleanup** (the manual button) deletes to every breached target immediately, no
-delay and no waiting for the schedule. Ghosted until a Simulate has shown you the
-plan for your current settings.
-
-**Automatic Cleanup** runs on its own; arming it always requires a Simulate
-first. The scheduler then checks every 15 minutes:
-
-- Headroom and Library Size Cap cleanups run at most once a day at your **Daily
-  run time**. On a day nothing needs deleting, that slot runs a maintenance
-  Simulate instead, so the plan stays fresh.
-- **Redline** fires on any check that finds free space below the floor.
-- **Deletion delay** holds daily deletions; a run marks candidates and a later
-  run deletes each as it comes due.
-- **The marked list keeps itself current** — every 15 minutes it drops entries
-  whose files are gone, that you protected, or that a recent watch pulled out of
-  the running, and marks more or fewer as the library changes.
-- **The plan stays matched to your config.** Scoring, filter and threshold
-  changes rebuild it in place from the last scan. Changing *monitored paths*
-  still needs a Simulate.
-- **Time zone** is the clock all of this runs on. Auto follows the container
-  clock, often UTC.
-
-Stopping or restarting mid-run is safe: the engine finishes the file it is on,
-records it, and shuts down cleanly. If your thresholds stop being safe while
-armed — say a bulk copy pushes the cap past the safety percentage — the
-scheduler returns to Monitor Only and tells you why.
-
-## TV cleanup
-
-TV works in **whole seasons**, never individual episodes. Movies and TV share
-one pool: the same monitored paths, the same space triggers, and one deletion
-order on the same 0–100 scale.
-
-The inventory — every show, its seasons, episode counts and on-disk sizes —
-comes from your media servers (Jellyfin and/or Plex, title-merged when both
-watch the same library); watch history comes from Jellyfin and Tautulli.
-**Sonarr is optional and cleanup-only**: it never supplies inventory, and is only
-asked to unmonitor a season before deletion.
-
-With a media server connected, TV cleanup on, and a Headroom target or Library
-Size Cap armed, every run handles seasons right before movies. It refreshes from
-the live servers (if any configured source fails to answer, the season side
-aborts without touching a file) and rebuilds the season plan; the run's scan
-then merges that plan with the freshly scored movies into one worst-first
-order, and the covering prefix of the pool's deficit decides the split.
-Seasons in that stretch are **marked**; the movies in it stay the movie
-cleanup's job — the two sides split one deficit, never double-covering it.
-
-Under Automatic Cleanup, due marks the current split still takes are deleted
-and recorded in `deleted.log`. With **Optional Sonarr cleanup** on the season
-is unmonitored first — a refusal from Sonarr leaves it intact and still marked
-— and Sonarr is asked to rescan afterwards.
-
-A season leaves the marked list the moment the plan stops taking it: the cap was
-raised, the show got protected or favorited, someone started watching, or enough
-space came back.
-
-## Notifications
-
-Optional outbound alerts via [Apprise](https://github.com/caronc/apprise),
-entirely off until you turn **Enable notifications** on.
-
-**When to alert** — the three below start on:
-
-- **Run summaries** — the scheduled daily Simulate and every cleanup: the plan,
-  what it removed and freed, and the storage picture. A manually started Simulate
-  never notifies (you are watching the dashboard); a manual Cleanup does.
-- **Marked between runs** — the 15-minute check can mark more as the disk fills.
-  Once per change, never repeatedly.
-- **Low space warning** — free space comes within your margin of the Redline
-  floor. Sent once on entering the zone, re-armed only after space recovers.
-- **Alert in Monitor Only** (off) — Monitor Only stays silent unless ticked;
-  Paused always sends nothing. Nothing is lost either way: the first alert after
-  you tick this reports what changed meanwhile.
-
-Every alert says which mode produced it. Under Automatic Cleanup the dates read
-as deletions; under Monitor Only the same dates read as eligibility.
-
-**What to include** — both start off, so out-of-the-box alerts stay short:
-
-- **Movie names** — lists the movies deleted, newly marked, or first in line.
-  Long lists are trimmed; without it you still get counts and dates. Seasons
-  reach the alerts as counts either way, never as names.
-- **Failed runs and errors** — alerts when a run stops dead, and lists what went
-  wrong on runs that finished with errors, in the same words the log uses.
-
-**Where to send** — fill in only what you use:
-
-| Service   | What to enter                                             |
-|-----------|-----------------------------------------------------------|
-| Discord   | The channel's webhook URL                                 |
-| Telegram  | Bot token + chat ID                                       |
-| Slack     | An incoming-webhook URL                                   |
-| Pushover  | User key + application token                              |
-| ntfy      | Topic (and an optional server for self-hosted)            |
-| Gotify    | Server URL + application token                            |
-| Custom    | Any [Apprise URL](https://github.com/caronc/apprise/wiki) — email via `mailto://`, Matrix, Home Assistant and 100+ more, one per line |
-
-**Send test notification** fires a test to your saved destinations, so save
-first — the button is greyed until a saved service exists. Each destination is
-rate-limited to one message per 10 seconds as a backstop; you should never
-notice. A user-initiated **Stop** is silent, and so is a **Debug Cleanup**.
-
-Alerts are best-effort: delivered *after* a run's work is done and recorded, on a
-separate thread with a timeout, so a slow notification service can never delay or
-abort a cleanup.
-
-## Safety rules
-
-- No monitored paths means no scan and no deletion.
-- Every deletion must resolve inside `/library` *and* inside a monitored path.
-  Symlinked media is never deleted.
-- Hardlinked media is never deleted either: when another file on the disk
-  shares its data (Radarr and Sonarr hardlink imports from a download that is
-  still seeding), deleting it would free no space. It is filtered as
-  *hardlinked* on Filtering & Scoring and becomes eligible once the other copy
-  is gone.
-- A scan that finds under half the watched movies the last one did (a
-  Tautulli or media-server history reset) stops before scoring anything. Run
-  Simulate once to accept history you cleared on purpose.
-- Deleting is opt-in per media type, and both types ship off.
-- A required media API failing during a run aborts it, and a run won't start
-  until every selected server is healthy. Radarr blocks a real Cleanup (so it
-  can forget what you delete) but never a Simulate.
-- Protections fail closed: a protected collection that no longer matches
-  anything aborts the run rather than running unprotected. Protected
-  collections and filtered titles are hard exclusions, not score penalties.
-- Plex/Jellyfin identity mismatches are skipped, never deleted. So is a series
-  folder name that matches under more than one monitored path.
-- The container drops every Linux capability but the four `entrypoint.py` needs
-  to become the PUID/PGID user, runs with `no-new-privileges`, and never mounts
-  the docker socket. `config.json` is written `0600` — it holds your tokens.
-- Editing connection or monitoring settings while Automatic Cleanup is on drops
-  it to Monitor Only. A threshold change keeps it running and rebuilds the plan,
-  unless the change leaves the library over a limit.
-- Every run does a fresh safety pre-check before acting. Stop is always safe:
-  deletions already made are permanent and recorded, but nothing is left
-  half-done.
-
-## Command line
-
-`cli.py` is a thin client for the running service — it calls the same API the
-GUI does, so every command goes through identical validation, safety gates and
-run state. The CLI and the browser are interchangeable.
-
-```bash
-python3 cli.py status                       # dashboard summary
-python3 cli.py connections autodetect       # detect + save API keys
-python3 cli.py dirs                         # browse library folders
-python3 cli.py simulate                     # preview deletions (streams live)
-python3 cli.py cleanup --yes                # delete to your thresholds now
-python3 cli.py config get                   # print the config (or one KEY)
-python3 cli.py config set HEADROOM_GB=500 RUN_MODE=paused
-python3 cli.py scoring set SCORE_BALANCE=80 MOVIE_CLEANUP_ENABLED=true
-python3 cli.py queue                        # the marked & eligible plan
-python3 cli.py history                      # deletion history
-python3 cli.py notify test                  # test the configured notifications
-python3 cli.py logs --section summary       # print a run-log section
-```
-
-Inside the container it is on the PATH as `mediareducer`, with `mr` as a short
-alias:
-
-```bash
-docker exec -it mediareducer mr status
-docker exec -it mediareducer mr config set HEADROOM_GB=500
-```
-
-The service URL defaults to `http://127.0.0.1:7474`; override with `--url` or
-`MEDIAREDUCER_URL`. Add `--json` for machine-readable output. `simulate`,
-`cleanup` and `debug-cleanup` stream progress until the run finishes (Ctrl-C
-detaches; the run continues). `cleanup` confirms unless you pass `--yes`.
-`--help` works on every command.
-
-## Debug mode
-
-**Debug mode** (Advanced) adds buttons that dump raw connection and run state
-into copyable popups, a **Debug Cleanup** that runs a real cleanup tick against
-the marked queue without deleting anything, and a notification preview showing
-what your alerts would say. It can only be turned on while Scheduler Mode is
-Paused or Monitor Only. **Download report** builds a diagnostic snapshot safe to
-attach to a bug report — titles, hosts, keys, paths and IPs are scrubbed or
-replaced with anonymous tokens.
-
-## Persistent files
-
-In the `/config` mount (`MEDIAREDUCER_DATA` on the host):
-
-| File | Purpose |
-| --- | --- |
-| `config.json` | Saved configuration. |
-| `lastrun.log` | Most recent run log. Every Simulate, Cleanup and Debug Cleanup archives a copy into `logs/`. |
-| `deleted.log` | Deletion history (erasable from the Dashboard). |
-| `logs/` | Archived run logs. |
-| `mediareducer.db` | All cached state in one SQLite file: metadata, schedule state, storage stats, the library snapshot, and the last plan. Survives restarts. |
-| `progress.json` | Run progress for the web UI, carried across restarts. |
-| `last_run_report.json` | Summary of the last run, used to build notifications. |
-| `title.ratings.tsv` | IMDb ratings dataset. |
-
-**Reset MediaReducer** (Advanced) removes configuration and state but always
-keeps the deletion history, the run logs and the IMDb dataset. It also clears
-the appearance cookies, though only for the browser that pressed it.
-
-You can hand-edit `config.json`, but it is checked against the same rules the UI
-uses, so an invalid edit locks things down until fixed.
-
-## Updating
-
-```bash
-cd /mnt/user/appdata/mediareducer
-git pull
-docker compose up -d --build
-```
-
-Settings and logs live in `/config`, so rebuilding never removes them.
-
-## Tests
-
-`tests/run_tests.sh` runs the unit and scoring-parity suites (hermetic, no
-network). `--integration` adds the full run pipeline over real HTTP against mock
-servers; `--e2e` adds the browser tests. See `tests/README.md`.
-
-[ARCHITECTURE.md](ARCHITECTURE.md) maps how `app.py` and `engine.py` fit
-together: run modes, the request-to-run flow, plan currency, the deletion-delay
-model, and the state files.
-
-## Troubleshooting
-
-**The Configuration tab is red.** A selected connection is failing. Opening the
-page jumps to the failing fields; fix the values or mounts, then **Check for
-Errors**.
-
-**A Config section is locked.** While a run is active every section is locked, on
-both tabs — the engine has already read its settings, so an edit would be
-discarded or silently apply to the next run. It unlocks when the run finishes.
-Otherwise read the banner: usually no server selected, credentials
-missing/failing, `/config` unreadable, server paths not matching `/library`, no
-monitored path saved, or Scheduler Mode set to Automatic Cleanup.
-
-**A run won't stop.** **Stop** asks the engine to finish the file it is on and
-exit. If a run is wedged and Stop has had a minute, **Advanced → Force stop**
-kills it outright — the one control that stays available while a run locks
-everything else. It costs something: the run's log is not archived, and a file
-being deleted at that instant can be missing from the history. If Force stop
-reports the engine didn't die, it is stuck in a system call the kernel won't
-interrupt, nearly always a network share that stopped answering; check the mount.
-
-**Protected collections don't appear.** They load only after the relevant API
-connects. **Check for Errors**, then return to Media Library Paths.
-
-**The library table is empty.** It is built by runs — run a Simulate with a
-connected server and at least one monitored path.
-
-**Library size looks stale.** Use the storage card's ↻, or clear the cache.
-Stats also refresh on the 15-minute clock and before every run.
-
-**Radarr did not remove a movie.** Radarr cleanup runs only when enabled, Radarr
-is connected, and the deleted file was the copy in Radarr's detected section.
-Redline emergency deletions skip Radarr cleanup.
-
-**Nothing is eligible.** If the Dashboard says you are over space limits but
-nothing is eligible, a media type is off in Cleanup Scope or a filter is
-disqualifying everything — the Filtering & Scoring table names the rule for each
-row.
+On Unraid, the template in [`unraid/`](unraid/) does the same. Then, in the web
+UI:
+
+1. **Configuration → Connections:** pick Plex, Jellyfin or both, and Auto Detect
+   the API keys.
+2. **Media Library Paths:** add the folders it may manage, such as `Movies` and
+   `TV Shows`.
+3. **Space Thresholds:** set a Headroom target.
+4. **Filtering & Scoring → Cleanup Scope:** allow movies, TV shows or both.
+5. **Dashboard → Simulate,** and check the plan before you turn on Automatic
+   Cleanup.
+
+## Documentation
+
+- [Install](docs/install.md): requirements, volumes, how paths are matched,
+  running outside Docker, updating
+- [First-time setup](docs/setup.md): every section of the Configuration tab
+- [Filtering & Scoring](docs/filtering-and-scoring.md): eligibility rules and the
+  score
+- [Running cleanups](docs/running.md): the Dashboard, run modes, TV cleanup
+- [Notifications](docs/notifications.md) · [Safety rules](docs/safety.md) ·
+  [Command line](docs/command-line.md) ·
+  [Troubleshooting](docs/troubleshooting.md)
+- For contributors: [Development](docs/development.md) ·
+  [Architecture](docs/architecture.md)
 
 ## License
 
-MIT. See `LICENSE`.
+MIT. See [LICENSE](LICENSE).

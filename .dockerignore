@@ -22,6 +22,6 @@ tools/
 .github/
 .claude/
 README.md
-ARCHITECTURE.md
+docs/
 CLAUDE.md
 docker-compose.yml

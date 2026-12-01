@@ -639,7 +639,7 @@ reset_files()
 _root = Path(__file__).resolve().parents[2]
 _offenders = []
 for _rel in ("templates", "static/js", "app.py", "engine.py", "notify.py",
-             "shared.py", "README.md", "ARCHITECTURE.md"):
+             "shared.py", "README.md", "docs"):
     _p = _root / _rel
     for f in ([_p] if _p.is_file() else sorted(_p.rglob("*"))):
         if f.is_file() and f.suffix in {".py", ".html", ".md", ".js"} \
