@@ -14,6 +14,10 @@
 
 - Switching tabs no longer flashes: the page you leave fades as you click and the next one fades in from the same point, instead of its content blinking out to almost nothing; a reload or Back no longer fades at all (f1c405c)
 - In the light theme, the theme button no longer reads Light for a moment before changing to Dark on every page you open (f1c405c)
+- A movie or TV season hardlinked to another file on the disk (an import Radarr or Sonarr hardlinked from a download still seeding) is no longer deleted. Deleting it freed no space, so free space stayed low and each check deleted another title. Filtering & Scoring shows it as filtered — hardlinked (3434464)
+- If Tautulli, Plex or Jellyfin loses its watch history, the next run stops instead of treating every movie as never watched. Nothing is deleted; run Simulate once if you cleared the history on purpose (ed8f893)
+- When one Jellyfin user's watch history can't be read just before a delete, Jellyfin movies are now kept that time, so a movie only that user had watched is never deleted (44bd01e)
+- A TV season that can't be deleted (its file list unreadable, or a file failing the path checks) is no longer left unmonitored in Sonarr (31b3949)
 
 ## 0.8.0: 2026-09-28
 
