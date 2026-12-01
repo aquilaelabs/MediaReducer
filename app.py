@@ -5825,9 +5825,10 @@ def _sonarr_series_for(series_list: list, entry: dict, folder_name: str) -> dict
 
 
 def _delete_tv_season(cfg: dict, entry: dict, report: dict) -> bool:
-    """Delete one season: unmonitor it in Sonarr first WHEN Sonarr is
-    configured (it is optional and cleanup-only), then remove its episode
-    files — freshly listed by the media server that indexed the series — from
+    """Delete one season: list its episode files (freshly, from the media
+    server that indexed the series) and check every one — path, symlink —
+    then unmonitor it in Sonarr WHEN Sonarr is configured (it is
+    optional and cleanup-only), then remove those files from
     under the resolved series folder, then tidy any now-empty season
     directory and ask Sonarr to rescan. Returns True when the mark is
     finished; False leaves it marked for the next pass. Any doubt — an id
@@ -5866,7 +5867,31 @@ def _delete_tv_season(cfg: dict, entry: dict, report: dict) -> bool:
     except OSError as e:
         return skip(f"could not verify the series folder ({e})")
 
-    # 1) Unmonitor the season FIRST, when Sonarr is part of the setup.
+    # 1) The season's files, as the media server that indexed the series
+    #    knows them — relative paths joined to OUR resolved series folder
+    #    (the server's absolute paths are in its own container namespace).
+    rels, err = _tv_season_relpaths(cfg, sid, entry.get("season"), series_dir.name)
+    if err:
+        return skip(err)
+
+    # Checked before anything changes, so a season that cannot be deleted is
+    # skipped whole: nothing unmonitored in Sonarr, nothing unlinked. The delete
+    # loop below repeats the path guards as its own last line of defence.
+    for rp, _want in rels:
+        if not rp.parts or rp.is_absolute() or any(p in ("..", ".") for p in rp.parts):
+            return skip(f"unsafe file path from the media server: {str(rp)!r}")
+        target = series_dir.joinpath(*rp.parts)
+        try:
+            if target.is_symlink():
+                return skip(f"refusing a symlink: {target}")
+            if not target.is_file():
+                continue
+            if not target.resolve().is_relative_to(series_real):
+                return skip(f"file escapes the series folder: {target}")
+        except OSError as e:
+            return skip(f"could not check {target} ({e})")
+
+    # 2) Unmonitor the season BEFORE deleting, when Sonarr is part of the setup.
     #    Deleting a monitored season just queues its re-download; if Sonarr is
     #    configured but won't take the change, nothing is deleted. No Sonarr
     #    configured = nothing manages downloads, nothing to unmonitor.
@@ -5907,13 +5932,6 @@ def _delete_tv_season(cfg: dict, entry: dict, report: dict) -> bool:
                               timeout=20, method="PUT", payload=match)
         except Exception as e:
             return skip(f"could not unmonitor the season in Sonarr ({e})")
-
-    # 2) The season's files, as the media server that indexed the series
-    #    knows them — relative paths joined to OUR resolved series folder
-    #    (the server's absolute paths are in its own container namespace).
-    rels, err = _tv_season_relpaths(cfg, sid, entry.get("season"), series_dir.name)
-    if err:
-        return skip(err)
 
     deleted, freed, dirs = 0, 0, set()
 

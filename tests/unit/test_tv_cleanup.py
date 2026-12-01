@@ -282,7 +282,8 @@ check("...and the YEAR chose our show over the same-title 1965 one",
       and ("PUT", "http://sonarr.test:8989/api/v3/series/9") not in CALLS, put)
 put_i = CALLS.index(("PUT", "http://sonarr.test:8989/api/v3/series/5"))
 files_i = CALLS.index(("JF", "/Shows/5/Episodes"))
-check("the unmonitor landed BEFORE the file list was even asked for", put_i < files_i, CALLS)
+check("the file list is read and checked BEFORE the unmonitor, so a season that "
+      "cannot be deleted is never left unmonitored", files_i < put_i, CALLS)
 check("Sonarr is asked to rescan after the deletion",
       ("POST", "http://sonarr.test:8989/api/v3/command") in CALLS, CALLS)
 
@@ -571,17 +572,28 @@ check("...while an ON switch still reports eligible seasons",
 # the size of files that no longer existed), and no re-stamp of the TV share,
 # so the engine went on subtracting a share nothing had freed.
 #
-# Staged with a symlink, which is one of the guards: episode one is a real
-# file and deletes, episode two is refused, so the abort happens with work
-# already done.
+# Staged with an unlink that fails on episode two: the path checks all run
+# before anything is touched now, so a failed delete is what is left that can
+# stop a season part-way.
 reset_files()
 reset_state()
-(S1 / "ep2.mkv").unlink()
-(S1 / "ep2.mkv").symlink_to(S1 / "ep1.mkv")
+_real_unlink = Path.unlink
+
+
+def _unlink_refusing_ep2(self, *a, **k):
+    if self.name == "ep2.mkv":
+        raise PermissionError(13, "Permission denied", str(self))
+    return _real_unlink(self, *a, **k)
+
+
 _partial = {"skipped": [], "deleted_seasons": [], "deleted_files": 0, "freed_bytes": 0}
-_res = A._delete_tv_season(dict(CFG, SONARR_CLEANUP_ENABLED=False),
-                           {"sid": "jellyfin:5", "season": 1, "title": "Dead Show",
-                            "year": 2001, "path": str(SHOW)}, _partial)
+Path.unlink = _unlink_refusing_ep2
+try:
+    _res = A._delete_tv_season(dict(CFG, SONARR_CLEANUP_ENABLED=False),
+                               {"sid": "jellyfin:5", "season": 1, "title": "Dead Show",
+                                "year": 2001, "path": str(SHOW)}, _partial)
+finally:
+    Path.unlink = _real_unlink
 check("a mid-season abort leaves the mark (it returns False)", _res is False, _res)
 check("...and the first episode really is gone", not (S1 / "ep1.mkv").exists())
 check("...so the report carries what it removed, not zero",
@@ -590,6 +602,26 @@ check("...and the season is recorded as partial, beside the skip reason",
       len(_partial["deleted_seasons"]) == 1
       and _partial["deleted_seasons"][0].get("partial") is True
       and len(_partial["skipped"]) == 1, _partial)
+reset_files()
+
+# ── A season that cannot be deleted whole is skipped before anything changes ─
+# A symlinked episode: the season is skipped with every file still on disk and
+# Sonarr never asked to unmonitor it.
+for _label, _stage in (
+        ("a symlinked episode",
+         lambda: ((S1 / "ep2.mkv").unlink(), (S1 / "ep2.mkv").symlink_to(S1 / "ep1.mkv"))),):
+    reset_files()
+    reset_state()
+    _stage()
+    CALLS.clear()
+    _r = {"skipped": [], "deleted_seasons": [], "deleted_files": 0, "freed_bytes": 0}
+    _res = A._delete_tv_season(CFG, {"sid": "jellyfin:5", "season": 1, "title": "Dead Show",
+                                     "year": 2001, "path": str(SHOW)}, _r)
+    check(f"{_label} skips the season whole: nothing deleted, nothing counted",
+          _res is False and (S1 / "ep1.mkv").exists() and _r["deleted_files"] == 0
+          and not _r["deleted_seasons"] and len(_r["skipped"]) == 1, _r)
+    check("...and Sonarr is never asked to unmonitor it",
+          not any(c[0] == "PUT" for c in CALLS), CALLS)
 reset_files()
 
 # ── The nomenclature guard ──────────────────────────────────────────────────
