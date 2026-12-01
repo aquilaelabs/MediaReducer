@@ -505,6 +505,9 @@ abort a cleanup.
   still seeding), deleting it would free no space. It is filtered as
   *hardlinked* on Filtering & Scoring and becomes eligible once the other copy
   is gone.
+- A scan that finds under half the watched movies the last one did (a
+  Tautulli or media-server history reset) stops before scoring anything. Run
+  Simulate once to accept history you cleared on purpose.
 - Deleting is opt-in per media type, and both types ship off.
 - A required media API failing during a run aborts it, and a run won't start
   until every selected server is healthy. Radarr blocks a real Cleanup (so it

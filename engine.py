@@ -4674,6 +4674,70 @@ def _snapshot_entry(title, year, rating, votes, plays, users,
     }
 
 
+# A scan that finds under half the watched titles the last snapshot had (among
+# the movies both know) reads as lost watch history, not a household that
+# stopped watching. Below the floor there is too little history to judge.
+HISTORY_COLLAPSE_FLOOR = 10
+HISTORY_COLLAPSE_RATIO = 0.5
+
+
+def _watched(row) -> bool:
+    return parse_int(row.get("plays"), 0) > 0 or parse_int(row.get("last_played"), 0) > 0
+
+
+def _watch_history_collapse(old_rows, new_by_path):
+    """(watched before, watched now) over the movies both snapshots hold, when
+    the new scan's count has fallen below HISTORY_COLLAPSE_RATIO of the old one;
+    None when history looks intact or there is too little of it to judge.
+
+    Watch history only grows on its own. A Tautulli reinstall, a reset of its
+    database, or Plex or Jellyfin pointed at a fresh one hands back the whole
+    catalogue with every play count at 0, and a scan that believed it would
+    score every loved movie as never watched and put it first in line."""
+    old_watched = new_watched = 0
+    for row in old_rows or []:
+        if not isinstance(row, dict) or (row.get("media_type") or "movie") != "movie":
+            continue
+        new = new_by_path.get(row.get("path"))
+        if new is None or not _watched(row):
+            continue
+        old_watched += 1
+        new_watched += 1 if _watched(new) else 0
+    if old_watched < HISTORY_COLLAPSE_FLOOR:
+        return None
+    if new_watched >= old_watched * HISTORY_COLLAPSE_RATIO:
+        return None
+    return old_watched, new_watched
+
+
+def _guard_watch_history(new_by_path) -> None:
+    """Stop a scan whose watch history has collapsed since the last snapshot,
+    before the snapshot is overwritten and before anything is scored or deleted.
+    A Simulate is how a person accepts history they cleared on purpose: it logs
+    the drop and writes the new snapshot, which every later run compares with."""
+    try:
+        with db.connect(DB_FILE) as conn:
+            old_rows = (db.read_snapshot(conn) or {}).get("movies") or []
+    except Exception as e:
+        log(f"WARN: could not read the last library snapshot to check watch history ({e}).")
+        return
+    drop = _watch_history_collapse(old_rows, new_by_path)
+    if drop is None:
+        return
+    before, now = drop
+    if RUN_MODE == "debug_sim":
+        log(f"WARN: watch history dropped from {before} watched movies to {now} since the "
+            f"last scan. This Simulate accepts it: later runs compare with the history "
+            f"read now.")
+        return
+    _abort_api_failure(
+        f"Watch history looks lost: {before} movies had been watched at the last scan, "
+        f"only {now} now. Nothing was deleted. If Tautulli, Plex or Jellyfin lost its "
+        f"history, restore it and run again; if you cleared it on purpose, run Simulate "
+        f"once to accept it.",
+        detail=f"watched before={before} now={now} (movies in both scans)")
+
+
 def _write_library_snapshot(movies: list) -> None:
     """Replace the library snapshot (movies table + its built_at/monitor_dirs
     meta), disturbing nothing else in the store. One transaction, run only after
@@ -5674,6 +5738,7 @@ def build_candidates():
             section_id=c.get("section_id") or _prev.get("section_id"),
             path=_key, resolution=c.get("resolution"), bitrate=c.get("bitrate"),
             video_codec=c.get("video_codec"))
+    _guard_watch_history(_snapshot_by_path)
     _write_library_snapshot(list(_snapshot_by_path.values()))
     log(f"Library snapshot written: {len(_snapshot_by_path)} movie(s) for the Filtering & Scoring page.")
 
