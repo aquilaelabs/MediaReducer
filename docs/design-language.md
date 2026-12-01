@@ -300,13 +300,13 @@ Buttons are sentence case and start with the verb (Clear cache, Reset to default
 
 ### one-name
 
-Applies to: templates, static/js, app.py, engine.py, notify.py, run_issues.py, README.md; wording, rename, message
+Applies to: templates, static/js, app.py, engine.py, notify.py, run_issues.py, README.md, docs; wording, rename, message
 
 One name for each thing everywhere: Simulate for the dry run and Cleanup for the run that deletes; Space Thresholds for Headroom target, Redline floor and Library Size Cap; deleted and freed; Done. Say title where a row can be a movie or a TV season.
 
 ### plain-words
 
-Applies to: templates, static/js, app.py, engine.py, notify.py, run_issues.py, README.md; wording, message, copy
+Applies to: templates, static/js, app.py, engine.py, notify.py, run_issues.py, README.md, docs; wording, message, copy
 
 Write short and plain: what happened, then what to do. No internal terms (no soft shelf, no near-ties). Em dashes, not hyphens, between clauses; an ellipsis character, not three dots; plurals written out, not (s).
 
