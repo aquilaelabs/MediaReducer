@@ -4241,6 +4241,7 @@ def _fresh_watch_data(source_ids) -> dict:
     if USE_JELLYFIN and jf_ids:
         agg = {jid: {"play_count": 0, "last_played": 0, "favorite": False} for jid in jf_ids}
         seen: set = set()          # jf ids at least one user actually returned
+        any_user_failed = False
         try:
             uids = list(_jellyfin_user_ids())
         except Exception as e:
@@ -4265,6 +4266,11 @@ def _fresh_watch_data(source_ids) -> dict:
                     user_failed = True
                     break
             if user_failed:
+                # One user's plays missing from the sum reads every movie as
+                # watched less than it was: a movie only that user watched since
+                # it was marked would pass as still unwatched. Finish reading
+                # (the log names each failure) but keep none of it.
+                any_user_failed = True
                 continue
             for item in items:
                 jid = str(item.get("Id"))
@@ -4279,6 +4285,10 @@ def _fresh_watch_data(source_ids) -> dict:
                 lp = _jellyfin_date_to_epoch(ud.get("LastPlayedDate"))
                 if lp > a["last_played"]:
                     a["last_played"] = lp
+        if any_user_failed:
+            log("Re-verify: a Jellyfin user's watch data could not be read, so no Jellyfin "
+                "movie can be confirmed unwatched this time; they are spared.")
+            seen = set()
         for jid in seen:            # omit ids no user returned; unverifiable, not "0 plays"
             out["jf:" + jid] = agg[jid]
 
