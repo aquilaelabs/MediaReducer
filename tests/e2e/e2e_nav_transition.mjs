@@ -229,6 +229,9 @@ async function press(name, path, holdMs, slowMs) {
       await r.continue();
     });
   }
+  // The page's own entrance must be over first, or what is read while the tab
+  // is held is the tail of that fade, not anything the press did.
+  await settled();
   await p.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await p.mouse.down();
   await p.waitForTimeout(holdMs);
