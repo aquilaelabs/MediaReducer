@@ -472,11 +472,12 @@ function scoreOne(m,cfg){
   // Score AND eligibility both follow the preview config, so the table shows
   // exactly what a run with these settings would skip. Checks mirror the
   // engine's skip order: movie cleanup switch → protected collection →
-  // Jellyfin favorite → no IMDb data → IMDb rating cutoff → grace period →
+  // hardlinked → Jellyfin favorite → no IMDb data → IMDb rating cutoff → grace period →
   // unplayed.
   const sc={...m,...retentionBreakdown(m,cfg)};
   if(!cfg.MOVIES_ON)sc.status='mov_off';
   else if(m.protected)sc.status='protected';
+  else if(m.hardlinked)sc.status='hardlinked';
   else if(cfg.JF_FAV&&m.favorite)sc.status='favorite';
   else if(imdbInUse(cfg)&&(m.rating==null||!(m.votes>0)))sc.status='nodata';
   else if(cfg.CUTOFF!=null&&m.rating>cfg.CUTOFF)sc.status='cutoff';
@@ -485,7 +486,7 @@ function scoreOne(m,cfg){
   else sc.status='ok';
   return sc;
 }
-const FILTER_LABELS={mov_off:'movie cleanup off',protected:'protected',favorite:'favorite',nodata:'no IMDb data',cutoff:'rating cutoff',grace:'grace period',unplayed:'unplayed',tv_off:'TV cleanup off',tv_oos:'off monitored paths',tv_ambiguous:'ambiguous folder',tv_latest:'latest season',tv_not_oldest:'not the oldest season',tv_newest:'newest season',tv_bigseason:'over the episode cap'};
+const FILTER_LABELS={mov_off:'movie cleanup off',protected:'protected',hardlinked:'hardlinked',favorite:'favorite',nodata:'no IMDb data',cutoff:'rating cutoff',grace:'grace period',unplayed:'unplayed',tv_off:'TV cleanup off',tv_oos:'off monitored paths',tv_ambiguous:'ambiguous folder',tv_latest:'latest season',tv_not_oldest:'not the oldest season',tv_newest:'newest season',tv_bigseason:'over the episode cap'};
 // One TV SEASON's eligibility, mirroring _tv_season_plan's exclusion ladder:
 // seasons are IN the pool, so an unfiltered season is eligible and ranks in
 // the same deletion order as the movies. Whole-series shields first (scope,
@@ -563,6 +564,7 @@ function seasonScore(m,cfg){
 const FILTER_REASONS={
   mov_off:'Movie cleanup is turned off in Cleanup Scope — no movie is eligible',
   protected:'In a protected collection — never deleted',
+  hardlinked:'Another file on the disk shares its data (often a download still seeding) — deleting it would free no space',
   favorite:'A Jellyfin user favorited this title',
   nodata:'No IMDb rating or votes found — not enough data to judge it',
   cutoff:'Above the IMDb rating cutoff',
@@ -1130,6 +1132,8 @@ async function loadPool(){
         bitrate:m.bitrate||0,
         videoCodec:m.video_codec||null,
         protected:!!m.protected,
+        // Seasons never carry it: the season side measures its own files.
+        hardlinked:!!m.hardlinked,
         favorite:!!m.favorite,
         // Anything not explicitly 'tv' is a movie, matching the store's default.
         mediaType:(m.media_type==='tv')?'tv':'movie',

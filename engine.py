@@ -4618,7 +4618,8 @@ def _snapshot_entry(title, year, rating, votes, plays, users,
                     protected=False, favorite=False, excluded=False,
                     source_id=None, jf_source_id=None,
                     tmdb_id=None, section_id=None, path=None,
-                    resolution=None, bitrate=0, video_codec=None) -> dict:
+                    resolution=None, bitrate=0, video_codec=None,
+                    hardlinked=False) -> dict:
     return {
         # Resolved /library path; the join key the incremental re-verify uses to
         # look up a marked movie's scoring inputs. Internal only: stripped from
@@ -4652,6 +4653,9 @@ def _snapshot_entry(title, year, rating, votes, plays, users,
         # reconcile apply the filter settings to these.
         "protected": bool(protected),
         "favorite": bool(favorite),
+        # Another name on the disk shares this file's data (a hardlink, most
+        # often a download still seeding), so deleting it would free nothing.
+        "hardlinked": bool(hardlinked),
         # Set when the scan hard-excluded this movie for a reason the reconcile
         # can't recompute (a Plex/Jellyfin identity mismatch), so the reconcile
         # keeps it out of the eligible set.
@@ -4904,13 +4908,22 @@ def score_candidate(c, now=None):
     return c
 
 
+def _has_other_links(st) -> bool:
+    """True when another directory entry shares this file's data: a hardlink,
+    typically the copy a download client is still seeding. Deleting this name
+    then frees no space at all, so a run that counted its size as freed would
+    see free space stay put and go on deleting the next title, and the next."""
+    return int(getattr(st, "st_nlink", 1) or 1) > 1
+
+
 def _hard_filter_reason(*, protected, favorite, imdb_rating, imdb_votes,
-                        added_at, play_count, last_played, now=None):
+                        added_at, play_count, last_played, now=None,
+                        hardlinked=False):
     """The hard-exclusion ladder — the deletion filters that are a pure function
     of a movie's stored facts — shared by the full scan (build_candidates) and the
     config-save reconcile so the two can never disagree on what is eligible.
 
-    Returns the stats-key reason a movie is EXCLUDED ("protected",
+    Returns the stats-key reason a movie is EXCLUDED ("protected", "hardlinked",
     "jellyfin_favorite", "no_imdb_data", "high_rated", "recently_added",
     "unplayed"), or None if it survives to scoring. Order matches build_candidates.
     NOT covered here (each caller handles them, since they need the raw row or the
@@ -4924,6 +4937,8 @@ def _hard_filter_reason(*, protected, favorite, imdb_rating, imdb_votes,
         return "movie_cleanup_off"
     if protected:
         return "protected"
+    if hardlinked:
+        return "hardlinked"
     if PROTECT_JELLYFIN_FAVORITES and favorite:
         return "jellyfin_favorite"
     # The rung decisions the TV season ladder also makes live in shared.py;
@@ -5197,6 +5212,7 @@ def build_candidates():
         "symlink": 0,
         "outside_monitored_dirs": 0,
         "protected": 0,
+        "hardlinked": 0,
         "identity_mismatch": 0,
         "movie_cleanup_off": 0,
         "jellyfin_favorite": 0,
@@ -5457,10 +5473,13 @@ def build_candidates():
         # overwritten after the dedup pass with their merged play stats.
         _snap_imdb = imdb_ratings.get(imdb_id) if imdb_id else None
         try:
-            _snap_size = file_path.stat().st_size
+            _snap_st = file_path.stat()
+            _snap_size = _snap_st.st_size
+            _snap_linked = _has_other_links(_snap_st)
             _snap_key = str(file_path.resolve())
         except OSError:
             _snap_size = 0
+            _snap_linked = False
             _snap_key = resolved_path
         _snapshot_by_path[_snap_key] = _snapshot_entry(
             title, item.get("year"),
@@ -5472,7 +5491,8 @@ def build_candidates():
             source_id=rating_key, jf_source_id=item.get("_jf_source_id"),
             tmdb_id=tmdb_id, section_id=section_id,
             path=_snap_key, resolution=item.get("video_resolution"),
-            bitrate=item.get("bitrate"), video_codec=item.get("video_codec"))
+            bitrate=item.get("bitrate"), video_codec=item.get("video_codec"),
+            hardlinked=_snap_linked)
 
         if protected:
             stats["protected"] += 1
@@ -5515,10 +5535,15 @@ def build_candidates():
         reason = _hard_filter_reason(
             protected=False, favorite=jf_favorite,
             imdb_rating=imdb_rating, imdb_votes=imdb_votes,
-            added_at=added_at, play_count=play_count, last_played=last_played)
+            added_at=added_at, play_count=play_count, last_played=last_played,
+            hardlinked=_snap_linked)
         if reason:
             stats[reason] += 1
-            if reason == "jellyfin_favorite":
+            if reason == "hardlinked":
+                log(f"SKIP hardlinked | title={title} | another file on the disk shares "
+                    f"its data (often a download still seeding), so deleting it would "
+                    f"free no space | path={file_path}")
+            elif reason == "jellyfin_favorite":
                 log(f"SKIP jellyfin_favorite | title={title} | path={file_path}")
             elif reason == "no_imdb_data":
                 log(f"SKIP no_imdb_data | title={title} | imdb_id={imdb_id or '(unresolved)'} | path={file_path}")
@@ -5606,6 +5631,7 @@ def build_candidates():
         "Candidate stats: "
         f"eligible={stats['eligible']} | "
         f"protected={stats['protected']} | "
+        f"hardlinked={stats['hardlinked']} | "
         f"identity_mismatch={stats['identity_mismatch']} | "
         f"symlink={stats['symlink']} | "
         f"jellyfin_favorite={stats['jellyfin_favorite']} | "
@@ -5641,6 +5667,7 @@ def build_candidates():
             c["added_at"], c["file_size"],
             protected=bool(_prev.get("protected")),
             favorite=bool(_prev.get("favorite")),
+            hardlinked=bool(_prev.get("hardlinked")),
             source_id=c.get("rating_key") or _prev.get("source_id"),
             jf_source_id=c.get("_jf_source_id") or _prev.get("jf_source_id"),
             tmdb_id=c.get("tmdb_id") or _prev.get("tmdb_id"),
@@ -6410,7 +6437,8 @@ def reconcile_from_snapshot(trigger="config change", *, refetch_protection=False
                 imdb_rating=row.get("rating"), imdb_votes=row.get("votes"),
                 added_at=parse_int(row.get("added_at"), 0),
                 play_count=parse_int(row.get("plays"), 0),
-                last_played=parse_int(row.get("last_played"), 0), now=now):
+                last_played=parse_int(row.get("last_played"), 0), now=now,
+                hardlinked=bool(row.get("hardlinked"))):
             continue
         candidates.append(_candidate_from_snapshot_row(row, key_by_resolved))
 
@@ -6697,6 +6725,7 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
     # entries, never silently shorting the emergency.
     work = []          # (key, Path, size_bytes, entry)
     dead = []          # marks whose file is already gone; dropped from the queue
+    linked = []        # marks whose file is hardlinked: deleting frees nothing
     unmounted = 0      # marks whose branch is offline; left alone, not "gone"
     gone_snapshot: set = set()   # gone files, deleted here or vanished; pruned from the snapshot too
     covered = 0
@@ -6739,7 +6768,7 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
             log(f"Fast path: sparing (watched since marked, or unverifiable): {entry.get('title') or key}")
             continue
         try:
-            size = p.stat().st_size
+            _st = p.stat()
         except FileNotFoundError:
             # Vanished between the exists() check and stat(); a dead mark only if
             # its branch is still mounted, same reason as above.
@@ -6747,6 +6776,15 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
                 dead.append(key)
             continue
         except OSError:
+            continue
+        size = _st.st_size
+        if _has_other_links(_st):
+            # Deleting it would free nothing (another name shares the data), so
+            # it can never cover the deficit. Drop the mark, as the next full
+            # scan would: the movie stays in the library.
+            linked.append(key)
+            log(f"Fast path: skipping and unmarking (hardlinked — deleting it would "
+                f"free no space): {entry.get('title') or key}")
             continue
         # The LOCAL stat is the size authority: a file replaced since the plan
         # (a quality upgrade) keeps its place in score order, but its fresh
@@ -6770,12 +6808,16 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
         gone_snapshot.update(dead)
         log(f"Fast path: dropped {len(dead)} marked movie(s) whose file was already "
             "gone from the queue.")
+    # Hardlinked marks leave the queue too, but the file is still there, so its
+    # snapshot row stays (the next scan files it under 'hardlinked').
+    for key in linked:
+        store.pop(key, None)
     if unmounted:
         log(f"Fast path: left {unmounted} marked movie(s) queued whose library branch is "
             "not mounted — they are not gone, the storage is. Coverage may fall short, "
             "which routes this run to the full scan.")
     if covered < to_free_bytes:
-        if dead or sizes_refreshed:
+        if dead or linked or sizes_refreshed:
             save_pending(store, snapshot_delete_paths=gone_snapshot)
         log(f"Fast path unavailable: after sparing {spared_watched} since-watched/unverifiable "
             f"movie(s) the marked queue covers only {bytes_to_gb(covered):.1f} GB of the "
@@ -7036,8 +7078,13 @@ def _debug_cleanup_delete_preview(to_free_bytes):
             log(f"Would spare (watched since marked, or unverifiable): {entry.get('title') or key}")
             continue
         try:
-            size = p.stat().st_size
+            _st = p.stat()
         except OSError:
+            continue
+        size = _st.st_size
+        if _has_other_links(_st):
+            log(f"Would skip (hardlinked — deleting it would free no space; "
+                f"dropped from queue): {entry.get('title') or key}")
             continue
         # Mirror the real fast path: a file replaced since the plan stays in
         # line at its FRESH size (the local stat is the truth); the preview
@@ -8174,6 +8221,9 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
     # scan time, when every one of these files still existed, so their rows are
     # phantoms: each queue save below prunes them from it in the same write.
     _gone_keys: set = set()
+    # Hardlinked since the scan: still on disk (so its snapshot row stays), but
+    # deleting it frees nothing, so it leaves the queue rather than wait in it.
+    _linked_keys: set = set()
     now_ts = time.time()
     emit_progress(phase="deleting", trigger=trigger, target_bytes=to_free_bytes,
                   deleted=0, bytes_freed=0, current_title="",
@@ -8217,11 +8267,21 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
             emit_progress(phase="deleting", current_title=candidate["title"],
                           deleted=deleted_count, bytes_freed=bytes_freed, target_bytes=to_free_bytes)
             try:
-                size_before = candidate["path"].stat().st_size if candidate["path"].exists() else 0
+                _st = candidate["path"].stat() if candidate["path"].exists() else None
             except OSError as e:
                 log(f"WARN: could not stat {candidate['path']} ({e}); skipping this candidate.")
                 continue
+            size_before = _st.st_size if _st is not None else 0
             key = str(candidate["path"])
+            if _st is not None and _has_other_links(_st):
+                # Hardlinked since the scan looked: deleting it frees nothing, so
+                # neither mark nor delete it, and don't count it toward the target.
+                log(f"SKIP hardlinked | {candidate['title']} | deleting it would free "
+                    f"no space | path={key}")
+                _linked_keys.add(key)
+                if mark_store.pop(key, None) is not None:
+                    mark_store_dirty = True
+                continue
             if use_delay:
                 entry = mark_store.get(key)
                 # An eligible queue entry (marked_at None) has never been
@@ -8314,7 +8374,7 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
         q: dict = {}
         for c in candidates:
             k = str(c["path"])
-            if k in _gone_keys:
+            if k in _gone_keys or k in _linked_keys:
                 continue
             e = kept_marks.get(k)
             if e is None:

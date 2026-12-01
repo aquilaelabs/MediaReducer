@@ -605,11 +605,14 @@ check("...and the season is recorded as partial, beside the skip reason",
 reset_files()
 
 # ── A season that cannot be deleted whole is skipped before anything changes ─
-# A symlinked episode: the season is skipped with every file still on disk and
-# Sonarr never asked to unmonitor it.
+# A symlinked episode, or one hardlinked to a file outside the library (a
+# download still seeding, so deleting it frees nothing): the season is skipped
+# with every file still on disk and Sonarr never asked to unmonitor it.
 for _label, _stage in (
         ("a symlinked episode",
-         lambda: ((S1 / "ep2.mkv").unlink(), (S1 / "ep2.mkv").symlink_to(S1 / "ep1.mkv"))),):
+         lambda: ((S1 / "ep2.mkv").unlink(), (S1 / "ep2.mkv").symlink_to(S1 / "ep1.mkv"))),
+        ("a hardlinked episode",
+         lambda: (S1.parent.parent.parent / "seeding-ep2.mkv").hardlink_to(S1 / "ep2.mkv"))):
     reset_files()
     reset_state()
     _stage()
@@ -622,6 +625,11 @@ for _label, _stage in (
           and not _r["deleted_seasons"] and len(_r["skipped"]) == 1, _r)
     check("...and Sonarr is never asked to unmonitor it",
           not any(c[0] == "PUT" for c in CALLS), CALLS)
+    _seed = S1.parent.parent.parent / "seeding-ep2.mkv"
+    if _seed.exists():
+        check("...and the skip says it would free no space",
+              "free no space" in _r["skipped"][0]["why"], _r["skipped"])
+        _seed.unlink()
 reset_files()
 
 # ── The nomenclature guard ──────────────────────────────────────────────────

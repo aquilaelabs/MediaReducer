@@ -116,7 +116,10 @@ CREATE TABLE IF NOT EXISTS movies (
     -- what the Quality bias ranks near-tied files by. NULL/0 when unknown.
     resolution  TEXT,
     bitrate     INTEGER,
-    video_codec TEXT
+    video_codec TEXT,
+    -- Another name on the disk shares the file's data (a hardlink, usually a
+    -- download still seeding): deleting it frees nothing, so it is never eligible.
+    hardlinked  INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_movies_path ON movies(path);
 CREATE TABLE IF NOT EXISTS queue (
@@ -423,6 +426,7 @@ def _movie_row_to_dict(r) -> dict:
         "resolution": r["resolution"],
         "bitrate": r["bitrate"] or 0,
         "video_codec": r["video_codec"],
+        "hardlinked": bool(r["hardlinked"]),
     }
 
 
@@ -451,7 +455,8 @@ _MOVIE_COLUMNS = ("ord", "path", "title", "year", "rating", "votes", "plays",
                   "users", "last_played", "size_gb", "size_bytes", "added_at",
                   "protected", "favorite", "excluded", "source_id",
                   "jf_source_id", "tmdb_id", "section_id", "media_type", "tv_status", "tv_episodes", "tv_episodes_watched", "tv_seasons", "tv_in_scope",
-                  "tv_scope_conflict", "resolution", "bitrate", "video_codec")
+                  "tv_scope_conflict", "resolution", "bitrate", "video_codec",
+                  "hardlinked")
 _QUEUE_COLUMNS = ("path", "ord", "title", "score", "size_bytes", "marked_at",
                   "delay_days", "tmdb_id", "section_id",
                   "resolution", "bitrate", "video_codec")
@@ -498,7 +503,8 @@ def _replace_type_rows(conn, media_type: str, rows_list) -> None:
           json.dumps(m["tv_seasons"]) if m.get("tv_seasons") else None,
           m.get("tv_in_scope"),
           json.dumps(m["tv_scope_conflict"]) if m.get("tv_scope_conflict") else None,
-          m.get("resolution"), m.get("bitrate") or 0, m.get("video_codec"))
+          m.get("resolution"), m.get("bitrate") or 0, m.get("video_codec"),
+          1 if m.get("hardlinked") else 0)
          for i, m in enumerate(rows_list or []) if isinstance(m, dict)],
     )
 

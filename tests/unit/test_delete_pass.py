@@ -355,6 +355,34 @@ check("...and the choice is explained",
       any("File size optimization" in x for x in r.logs),
       [x for x in r.logs if "optimi" in x])
 
+
+# ── A hardlinked file frees nothing ──────────────────────────────────────────
+# Radarr and Sonarr hardlink an import from the download client's folder, which
+# goes on seeding the same bytes. Unlinking the library name then frees nothing:
+# counted as freed, it let free space stay put while every Redline tick deleted
+# the next title. The walk passes over such a file, neither marking nor
+# deleting it, and covers the target with files that do free space.
+cands = library([(100, 1.0), (100, 2.0), (100, 3.0)])
+seed = TMP / f"case{_case[0]}-seeding.mkv"
+seed.hardlink_to(cands[0]["path"])
+r = walk(cands, target=150)
+check("a hardlinked file is passed over, not deleted",
+      cands[0]["path"].exists() and seed.exists(), r.report["deleted_items"])
+check("...and the target is covered by files that free space",
+      not cands[1]["path"].exists() and not cands[2]["path"].exists()
+      and r.report["bytes_freed"] == 200, r.report["bytes_freed"])
+check("...and the log says why",
+      any(x.startswith("SKIP hardlinked | M0") for x in r.logs),
+      [x for x in r.logs if "hardlink" in x])
+cands = library([(100, 1.0), (100, 2.0)])
+(TMP / f"case{_case[0]}-seeding.mkv").hardlink_to(cands[0]["path"])
+r = walk(cands, target=50, delay_days=7,
+         queue={str(cands[0]["path"]): mark("M0", age_days=1)})
+check("with a deletion delay a hardlinked file is not marked, and loses its old mark",
+      str(cands[0]["path"]) not in (r.saves[-1][0] if r.saves else {})
+      and str(cands[1]["path"]) in (r.saves[-1][0] if r.saves else {}),
+      r.saves[-1][0] if r.saves else None)
+
 print("RESULT:", "PASS" if ok else "FAIL")
 shutil.rmtree(TMP, ignore_errors=True)
 sys.exit(0 if ok else 1)

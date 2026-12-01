@@ -500,6 +500,11 @@ abort a cleanup.
 - No monitored paths means no scan and no deletion.
 - Every deletion must resolve inside `/library` *and* inside a monitored path.
   Symlinked media is never deleted.
+- Hardlinked media is never deleted either: when another file on the disk
+  shares its data (Radarr and Sonarr hardlink imports from a download that is
+  still seeding), deleting it would free no space. It is filtered as
+  *hardlinked* on Filtering & Scoring and becomes eligible once the other copy
+  is gone.
 - Deleting is opt-in per media type, and both types ship off.
 - A required media API failing during a run aborts it, and a run won't start
   until every selected server is healthy. Radarr blocks a real Cleanup (so it

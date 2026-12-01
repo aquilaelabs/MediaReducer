@@ -5826,8 +5826,8 @@ def _sonarr_series_for(series_list: list, entry: dict, folder_name: str) -> dict
 
 def _delete_tv_season(cfg: dict, entry: dict, report: dict) -> bool:
     """Delete one season: list its episode files (freshly, from the media
-    server that indexed the series) and check every one — path, symlink —
-    then unmonitor it in Sonarr WHEN Sonarr is configured (it is
+    server that indexed the series) and check every one — path, symlink,
+    hardlink — then unmonitor it in Sonarr WHEN Sonarr is configured (it is
     optional and cleanup-only), then remove those files from
     under the resolved series folder, then tidy any now-empty season
     directory and ask Sonarr to rescan. Returns True when the mark is
@@ -5888,6 +5888,12 @@ def _delete_tv_season(cfg: dict, entry: dict, report: dict) -> bool:
                 continue
             if not target.resolve().is_relative_to(series_real):
                 return skip(f"file escapes the series folder: {target}")
+            # Another name shares this file's data (a hardlink, usually a
+            # download still seeding): deleting the season would free nothing.
+            if target.stat().st_nlink > 1:
+                return skip(f"{target.name} is hardlinked to another file on the disk "
+                            f"(often a download still seeding), so deleting this season "
+                            f"would free no space")
         except OSError as e:
             return skip(f"could not check {target} ({e})")
 
