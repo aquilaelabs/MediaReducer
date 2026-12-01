@@ -1,6 +1,6 @@
 # The design language
 
-What this project looks like, in one place. Written by BuilderBot's Design view from the notebook, so edit it there, or edit here and say so in the notebook. Every surface follows it; a change to the look is a change to this file first.
+What this space looks like, in one place. Written by AerieOS's Design view from the notebook, so edit it there, or edit here and say so in the notebook. Every surface follows it; a change to the look is a change to this file first.
 
 It governs MediaReducer's web UI: its three pages, the shared header, the log window and popups (static/css).
 
@@ -128,7 +128,7 @@ Motion is short and says something changed. It is more than the quiet preset: be
 
 ## Rules
 
-Each is one rule of the design, by name; a session is handed one on the turn it edits a file or is asked about a word the rule names, and `bb design show NAME` reads one.
+Each is one rule of the design, by name; a session is handed one on the turn it edits a file or is asked about a word the rule names, and `aerie design show NAME` reads one.
 
 ### tokens-only
 
@@ -517,7 +517,7 @@ Notes:
   What can be deleted and in what order. Changes preview instantly and Save applies them. A section with an invalid value is flagged on its header even while collapsed. The explorer card holds two sub-panels, step 1 and step 2, side by side; the Library card holds a two-row toolbar, the table in deletion order (# first, Retention and Eligibility last) and its paging.
   Measured: at 1280px Movie facts and the score breakdown sit side by side (558px and 616px wide, 516px tall); at 390px the breakdown drops under Movie facts and the table scrolls sideways inside its own card, never the page. The page is long: about 2350px at desktop and 3540px on a phone, most of it the library table at 25 rows a page. Scoring & Ordering is four equal cards to a row like Eligibility Filters (2 at tablet width, 1 on a phone); the balance slider no longer spans two. Quality bias depends on File size optimization: while that is unchecked its card stays visible but ghosted (connection-ghost) with the note 'Turn on File size optimization to unlock this.' The pager sits at the left (‹ Prev, page n of m, Next ›, rows per page) and is hidden when there is one page. Jellyfin favorites is ghosted with Connect Jellyfin to unlock this until Jellyfin connects. Season eligibility is a dropdown and the two TV weights are sliders. The IMDb note, when ratings are missing, is its own line between the toolbar and the table, and a footnote under the table explains # and the bracket.
 This page's own rules:
-  filtering-scoring/chart-colours: static/css/explorer.css, static/js/explorer.js, templates/deletion_score_explorer.html; chart, pie, slider (`bb design show filtering-scoring/chart-colours` reads it)
+  filtering-scoring/chart-colours: static/css/explorer.css, static/js/explorer.js, templates/deletion_score_explorer.html; chart, pie, slider (`aerie design show filtering-scoring/chart-colours` reads it)
 
 #### Rules of Filtering & Scoring's own
 
@@ -552,9 +552,9 @@ Notes:
   The .pr-popup family, centred over a dimmed page, 14px radius: a header with the title and a close x, the body, and a foot with the buttons at the right. Welcome to MediaReducer (opens once on a fresh install and from ?; shows the version and build), the confirm dialog, IMDb ratings needed, Deletion History (a table, --fill --table, opened from the Last Run card; titled Marked & Eligible Deletions when opened on the marked list) and Browse Library, the folder browser (--fill). Toasts are not popups: they stack at the bottom right, 24px in, and stretch across the bottom on a phone.
   Measured: 860px wide at 1280px, the confirm dialog 520px and Deletion History 1180px. At 390px each keeps 8px from every edge, except Deletion History, which fills the screen. Debug mode adds one outside the family: the debug output box (Library snapshot state, Cache contents…), a plain dialog with Copy, Download and Close in its header. Exceptions at the foot: Deletion History has Download and Erase log and closes only by its ×; Browse Library has no foot; the confirm dialog can carry a third button; the welcome guide adds Get started in Configuration.
 This page's own rules:
-  popups/one-family: static/css, static/js, templates; modal, popup, dialog (`bb design show popups/one-family` reads it)
-  popups/confirm-deletes: static/css, static/js, templates; confirm, delete (`bb design show popups/confirm-deletes` reads it)
-  popups/toasts: static/css, static/js, templates; toast (`bb design show popups/toasts` reads it)
+  popups/one-family: static/css, static/js, templates; modal, popup, dialog (`aerie design show popups/one-family` reads it)
+  popups/confirm-deletes: static/css, static/js, templates; confirm, delete (`aerie design show popups/confirm-deletes` reads it)
+  popups/toasts: static/css, static/js, templates; toast (`aerie design show popups/toasts` reads it)
 
 #### Rules of Popups's own
 
@@ -562,7 +562,7 @@ This page's own rules:
 
 Applies to: static/css, static/js, templates; modal, popup, dialog
 
-For Popups. Popups are one family: a Bootstrap modal with .pr-popup, plus --fill for a popup that fills the viewport and --table for one holding a table. They are the welcome guide, the confirm dialog, the IMDb help, Deletion History and the library folder browser. Each has a close x at the top right. The foot holds a quiet outline Close (Cancel on the confirm dialog), except Deletion History, whose foot is Download and Erase log, and the folder browser, which has none. Debug mode's output box is the one dialog outside the family.
+Popups are one family: a Bootstrap modal with .pr-popup, plus --fill for a popup that fills the viewport and --table for one holding a table. They are the welcome guide, the confirm dialog, the IMDb help, Deletion History and the library folder browser. Each has a close x at the top right. The foot holds a quiet outline Close (Cancel on the confirm dialog), except Deletion History, whose foot is Download and Erase log, and the folder browser, which has none. Debug mode's output box is the one dialog outside the family.
 
 ##### popups/confirm-deletes
 
@@ -574,4 +574,4 @@ A confirmation before anything is deleted names what will be deleted and when, a
 
 Applies to: static/css, static/js, templates; toast
 
-For Popups. Toasts are tinted from popup-bg toward their meaning by color-mix (info toward text-accent, success toward the steel-blue accent, warning toward text-warning, danger toward text-danger), so they sit in the palette in both themes.
+Toasts are tinted from popup-bg toward their meaning by color-mix (info toward text-accent, success toward the steel-blue accent, warning toward text-warning, danger toward text-danger), so they sit in the palette in both themes.
