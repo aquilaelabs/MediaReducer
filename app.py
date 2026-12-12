@@ -908,6 +908,10 @@ def _config_file_issues(saved: dict) -> list[dict]:
             _validate_daily_run_time(saved["DAILY_RUN_TIME"])
         except ValueError:
             bad("DAILY_RUN_TIME", "must be a 24-hour HH:MM time")
+    if "TV_SEASON_ELIGIBILITY" in saved:
+        v = saved["TV_SEASON_ELIGIBILITY"]
+        if not isinstance(v, str) or v.strip().lower() not in ("oldest", "except_newest", "all"):
+            bad("TV_SEASON_ELIGIBILITY", 'must be "oldest", "except_newest", or "all"')
     return issues
 
 

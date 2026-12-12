@@ -188,6 +188,9 @@ def line_for(category, count=1, detail=""):
     return text
 
 
+_MAX_DETAILS_PER_CATEGORY = 20
+
+
 def summarize(issues):
     """Fold raw issues into one entry per category, ordered errors-first.
 
@@ -215,15 +218,19 @@ def summarize(issues):
             count = max(1, int(raw.get("count", 1)))
         except (TypeError, ValueError):
             count = 1
-        entry = folded.setdefault(category, {"count": 0, "details": []})
+        entry = folded.setdefault(category, {"count": 0, "details": [], "seen": set()})
         entry["count"] += count
         incoming = raw.get("details")
         if not isinstance(incoming, (list, tuple)):
             incoming = [raw.get("detail")]
-        for detail in incoming:
-            detail = str(detail or "").strip()
-            if detail and detail not in entry["details"]:
-                entry["details"].append(detail)
+        if len(entry["details"]) < _MAX_DETAILS_PER_CATEGORY:
+            for detail in incoming:
+                detail = str(detail or "").strip()
+                if detail and detail not in entry["seen"]:
+                    entry["seen"].add(detail)
+                    entry["details"].append(detail)
+                    if len(entry["details"]) >= _MAX_DETAILS_PER_CATEGORY:
+                        break
 
     out = []
     for category, entry in folded.items():

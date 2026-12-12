@@ -24,6 +24,7 @@ MEDIAREDUCER_URL environment variable. Requires the MediaReducer service to be
 running (it already is, if the scheduler is doing automatic cleanups)."""
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -58,12 +59,29 @@ GB = 1_000_000_000
 
 # Runtime-only / env-derived keys the server fills in on load. Never write them
 # back through a config save (they'd just be clutter, overridden on next load).
-_DERIVED_KEYS = ("CHECK_PATH", "TAUTULLI_APPDATA", "RADARR_APPDATA")
+_DERIVED_KEYS = ("CHECK_PATH", "TAUTULLI_APPDATA", "RADARR_APPDATA", "SONARR_APPDATA")
 _LIST_KEYS = {"MONITOR_DIRS", "PROTECTED_COLLECTIONS", "JELLYFIN_PROTECTED_COLLECTIONS",
-              "MOVIE_EXTENSIONS"}
+              "MOVIE_EXTENSIONS", "NOTIFY_CUSTOM_URLS"}
+# Keys that are always strings (API keys, tokens, URLs, chat IDs, enums, times)
+# and must NEVER be coerced to int/float/bool or None on blank (B51).
+_STRING_KEYS = {
+    "RUN_MODE", "DAILY_RUN_TIME", "TIME_ZONE", "DISPLAY_TIME_FORMAT",
+    "TV_SEASON_ELIGIBILITY", "IMDB_RATINGS_URL", "OUTPUT_DIR",
+    "TAUTULLI_URL", "TAUTULLI_API_KEY", "PLEX_URL", "PLEX_TOKEN",
+    "JELLYFIN_URL", "JELLYFIN_API_KEY", "RADARR_URL", "RADARR_API_KEY",
+    "SONARR_URL", "SONARR_API_KEY",
+    "NOTIFY_DISCORD_WEBHOOK", "NOTIFY_TELEGRAM_BOT_TOKEN", "NOTIFY_TELEGRAM_CHAT_ID",
+    "NOTIFY_SLACK_WEBHOOK", "NOTIFY_PUSHOVER_USER_KEY", "NOTIFY_PUSHOVER_TOKEN",
+    "NOTIFY_NTFY_TOPIC", "NOTIFY_NTFY_SERVER", "NOTIFY_GOTIFY_SERVER", "NOTIFY_GOTIFY_TOKEN",
+}
 # Filtering & Scoring keys. These save through /api/score-config, not /api/config.
-_SCORE_KEYS = ("SCORE_BALANCE", "GRACE_PERIOD_DAYS", "MAX_IMDB_RATING", "NEAR_TIE_PTS",
-               "MAX_STALENESS_MONTHS", "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES")
+_SCORE_KEYS = (
+    "SCORE_BALANCE", "GRACE_PERIOD_DAYS", "MAX_IMDB_RATING", "NEAR_TIE_PTS",
+    "QUALITY_BIAS", "MAX_STALENESS_MONTHS", "SKIP_UNPLAYED_MOVIES",
+    "PROTECT_JELLYFIN_FAVORITES", "MOVIE_CLEANUP_ENABLED", "TV_CLEANUP_ENABLED",
+    "TV_SERIES_WATCH_BUMP", "TV_WATCH_WEIGHT", "TV_SEASON_ELIGIBILITY",
+    "TV_MAX_SEASON_EPISODES",
+)
 
 
 class ApiError(Exception):
@@ -134,27 +152,44 @@ def out(obj, as_json):
 
 
 def parse_value(key, raw):
-    """Turn a KEY=VALUE string value into a typed config value."""
+    """Turn a KEY=VALUE string value into a typed config value using key-aware
+    schema rules so numeric/scientific API keys stay strings, empty list values
+    clear to [], and non-finite floats never emit invalid JSON (B51)."""
     s = raw.strip()
     low = s.lower()
+    if key in _STRING_KEYS:
+        return s
+    if key in _LIST_KEYS:
+        if low in ("null", "none", ""):
+            return []
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return parsed
+            except ValueError:
+                pass
+        return [x.strip() for x in s.split(",") if x.strip()]
     if low in ("true", "false"):
         return low == "true"
     if low in ("null", "none", ""):
         return None
-    if key in _LIST_KEYS:
-        if s.startswith("["):
-            return json.loads(s)
-        return [x.strip() for x in s.split(",") if x.strip()]
     if s.startswith(("[", "{")):
         try:
             return json.loads(s)
         except ValueError:
             pass
     try:
-        return int(s) if not any(c in low for c in ".e") else float(s)
+        val = int(s) if not any(c in low for c in ".e") else float(s)
+        if isinstance(val, float) and not math.isfinite(val):
+            return s
+        return val
     except ValueError:
         try:
-            return float(s)
+            val = float(s)
+            if not math.isfinite(val):
+                return s
+            return val
         except ValueError:
             return s
 
@@ -173,8 +208,8 @@ def _kv_pairs(items):
 def cmd_status(args, base):
     code, d = api("GET", "/api/status", base)
     if out(d, args.json):
-        return 0
-    if not isinstance(d, dict):
+        return 0 if code < 400 else 1
+    if code >= 400 or not isinstance(d, dict):
         print(d)
         return 1
     run = ("running (cleanup)" if d.get("run_cleanup") else
@@ -211,7 +246,9 @@ def cmd_status(args, base):
 
 def cmd_scoring_get(args, base):
     code, cfg = api("GET", "/api/config", base)
-    if not isinstance(cfg, dict):
+    if code >= 400 or not isinstance(cfg, dict):
+        if out(cfg, args.json):
+            return 1
         print(cfg)
         return 1
     scoring = {k: cfg.get(k) for k in _SCORE_KEYS}
@@ -225,7 +262,9 @@ def cmd_scoring_get(args, base):
 
 def cmd_config_get(args, base):
     code, cfg = api("GET", "/api/config", base)
-    if not isinstance(cfg, dict):
+    if code >= 400 or not isinstance(cfg, dict):
+        if out(cfg, args.json):
+            return 1
         print(cfg)
         return 1
     if args.key:
@@ -283,6 +322,15 @@ def cmd_config_set(args, base):
     updates = _kv_pairs(args.assignments)
     score_updates = {k: v for k, v in updates.items() if k in _SCORE_KEYS}
     cfg_updates = {k: v for k, v in updates.items() if k not in _SCORE_KEYS}
+    if cfg_updates and score_updates and args.json:
+        c_code, c_d = _post_config(base, cfg_updates, args.timeout)
+        s_code, s_d = _post_score(base, score_updates, args.timeout)
+        c_ok = isinstance(c_d, dict) and c_d.get("ok") and c_code < 400
+        s_ok = isinstance(s_d, dict) and s_d.get("ok") and s_code < 400
+        out({"ok": bool(c_ok and s_ok),
+             "config": {"status": c_code, "response": c_d},
+             "scoring": {"status": s_code, "response": s_d}}, True)
+        return 0 if (c_ok and s_ok) else 1
     rc = 0
     if cfg_updates:
         code, d = _post_config(base, cfg_updates, args.timeout)
@@ -336,14 +384,14 @@ def cmd_config_fix(args, base):
 def cmd_connections_check(args, base):
     code, d = api("POST", "/api/config/check", base, body={}, timeout=args.timeout)
     if out(d, args.json):
-        return 0
-    if not isinstance(d, dict):
+        return 0 if code < 400 else 1
+    if code >= 400 or not isinstance(d, dict):
         print(d)
         return 1
     health = d.get("connection_health") or d
     print(f"Overall: {'ok' if health.get('critical_ok') else 'ATTENTION NEEDED'}  "
           f"(severity: {health.get('severity', '—')})")
-    for svc in ("tautulli", "plex", "jellyfin", "radarr"):
+    for svc in ("tautulli", "plex", "jellyfin", "radarr", "sonarr"):
         key = f"{svc}_connected"
         if key in health:
             print(f"  {svc:9} {'connected' if health.get(key) else 'not connected / disabled'}")
@@ -356,30 +404,46 @@ def cmd_connections_autodetect(args, base):
     """Detect API keys from the mounted appdata and SAVE the ones it found —
     the CLI equivalent of clicking Auto Detect and then Save in the GUI."""
     code, d = api("POST", "/api/connections/autodetect", base, body={}, timeout=args.timeout)
-    if out(d, args.json):
-        return 0
+    if code >= 400 or not isinstance(d, dict):
+        if out(d, args.json):
+            return 1
+        print(d)
+        return 1
     values = d.get("values") if isinstance(d, dict) else None
     detected = {k: v for k, v in (values or {}).items() if str(v or "").strip()}
-    for k in sorted((values or {})):
-        print(f"  {k}: {'detected' if k in detected else '—'}")
     if not detected:
-        print("Nothing detected — check the appdata mounts (tautulli/radarr).")
+        if out({**d, "saved": False}, args.json):
+            return 1
+        for k in sorted((values or {})):
+            print(f"  {k}: —")
+        print("Nothing detected — check the appdata mounts (tautulli/radarr/sonarr).")
         return 1
     if args.dry_run:
+        if out({**d, "saved": False, "dry_run": True}, args.json):
+            return 0
+        for k in sorted((values or {})):
+            print(f"  {k}: {'detected' if k in detected else '—'}")
         print("(--dry-run: nothing saved)")
         return 0
-    code, resp = _post_config(base, detected, args.timeout)
-    if isinstance(resp, dict) and resp.get("ok"):
+    # B51: Always save BEFORE printing JSON so --json autodetect persists keys.
+    save_code, resp = _post_config(base, detected, args.timeout)
+    saved_ok = isinstance(resp, dict) and resp.get("ok") and save_code < 400
+    if args.json:
+        out({**d, "saved": bool(saved_ok), "save_status": save_code, "save_response": resp}, True)
+        return 0 if saved_ok else 1
+    for k in sorted((values or {})):
+        print(f"  {k}: {'detected' if k in detected else '—'}")
+    if saved_ok:
         print(f"Saved {len(detected)} detected key(s).")
         return 0
-    return _report_save(resp, code, False)
+    return _report_save(resp, save_code, False)
 
 
 def cmd_collections(args, base):
     code, d = api("POST", "/api/collections", base, body={}, timeout=args.timeout)
     if out(d, args.json):
-        return 0
-    if not isinstance(d, dict):
+        return 0 if code < 400 else 1
+    if code >= 400 or not isinstance(d, dict):
         print(d)
         return 1
     _, cfg = api("GET", "/api/config", base)
@@ -413,8 +477,8 @@ def cmd_collections(args, base):
 def cmd_queue(args, base):
     code, d = api("GET", "/api/logs/deleted", base, body=None)
     if out(d, args.json):
-        return 0
-    if not isinstance(d, dict):
+        return 0 if code < 400 else 1
+    if code >= 400 or not isinstance(d, dict):
         print(d)
         return 1
     marked = d.get("marked") or []
@@ -434,14 +498,15 @@ def cmd_queue(args, base):
 def cmd_history(args, base):
     code, d = api("GET", f"/api/logs/deleted?limit={args.limit}", base)
     if out(d, args.json):
-        return 0
-    if not isinstance(d, dict):
+        return 0 if code < 400 else 1
+    if code >= 400 or not isinstance(d, dict):
         print(d)
         return 1
     print(f"Deleted total: {d.get('count', 0)} movies, {d.get('reclaimed_label') or bytes_gb(d.get('reclaimed_bytes'))}")
     entries = d.get("entries") or []
     for e in entries[: args.limit]:
-        print(f"  {e.get('when') or e.get('date') or ''}  {(e.get('title') or '?')[:48]:<48} "
+        when = e.get("time") or e.get("when") or e.get("date") or ""
+        print(f"  {when}  {(e.get('title') or '?')[:48]:<48} "
               f"{bytes_gb(e.get('size_bytes'))}")
     if not entries:
         print("  (no deletions recorded)")
@@ -458,8 +523,8 @@ def cmd_history_clear(args, base):
 def cmd_library(args, base):
     code, d = api("GET", "/api/library-snapshot", base)
     if out(d, args.json):
-        return 0
-    if not isinstance(d, dict):
+        return 0 if code < 400 else 1
+    if code >= 400 or not isinstance(d, dict):
         print(d)
         return 1
     rows = d.get("movies") or d.get("rows") or []
@@ -486,7 +551,10 @@ def cmd_logs(args, base):
     else:
         code, d = api("GET", f"/api/logs/last?lines={args.lines}", base)
     if out(d, args.json):
-        return 0
+        return 0 if code < 400 else 1
+    if code >= 400:
+        print(d, file=sys.stderr)
+        return 1
     text = d.get("content") if isinstance(d, dict) else d
     print(text or "(no log yet)")
     return 0
@@ -500,7 +568,10 @@ def cmd_refresh(args, base):
 def cmd_cache_status(args, base):
     code, d = api("GET", "/api/cache/status", base)
     if out(d, args.json):
-        return 0
+        return 0 if code < 400 else 1
+    if code >= 400:
+        print(d, file=sys.stderr)
+        return 1
     print(json.dumps(d, indent=2) if isinstance(d, dict) else d)
     return 0
 
@@ -515,7 +586,10 @@ def cmd_cache_clear(args, base):
 def cmd_imdb_status(args, base):
     code, d = api("GET", "/api/imdb/status", base)
     if out(d, args.json):
-        return 0
+        return 0 if code < 400 else 1
+    if code >= 400:
+        print(d, file=sys.stderr)
+        return 1
     print(json.dumps(d, indent=2) if isinstance(d, dict) else d)
     return 0
 
@@ -561,12 +635,19 @@ _PHASE_LABELS = {"checking": "Checking connections", "library": "Reading library
 def _stream_run(base):
     last_line = None
     last_phase = None
+    empty_polls = 0
     try:
         while True:
             code, p = api("GET", "/api/run/progress", base, timeout=15)
-            if not isinstance(p, dict) or not p.get("status"):
+            if code >= 400 or not isinstance(p, dict) or not p.get("status"):
+                empty_polls += 1
+                if empty_polls >= 10:
+                    print(f"  ERROR: progress endpoint returned no run status ({code}) after {empty_polls} polls.",
+                          file=sys.stderr)
+                    return 1
                 time.sleep(1.0)
                 continue
+            empty_polls = 0
             status = p.get("status")
             phase = p.get("phase") or ""
             if phase != last_phase and phase in _PHASE_LABELS:
@@ -598,6 +679,15 @@ def _progress_line(p):
     return ""
 
 
+def _safe_report_filename(raw_name):
+    """Sanitize a server-supplied report filename so it can never traverse
+    directories or overwrite arbitrary client files (B45)."""
+    name = os.path.basename(str(raw_name or "").replace("\\", "/")).strip()
+    if not name or name in (".", ".."):
+        return "mediareducer-report.txt"
+    return name
+
+
 def cmd_report(args, base):
     code, d = api("POST", "/api/debug/report", base, body={}, timeout=args.timeout)
     if out(d, args.json):
@@ -607,10 +697,18 @@ def cmd_report(args, base):
         msg = d.get("error") if isinstance(d, dict) else d
         print(f"Could not build report ({code}): {msg}", file=sys.stderr)
         return 1
-    dest = args.output or (d.get("filename") if isinstance(d, dict) else None)
+    if args.output:
+        dest = args.output
+    else:
+        raw_fn = d.get("filename") if isinstance(d, dict) else None
+        dest = _safe_report_filename(raw_fn) if raw_fn else None
     if dest and dest != "-":
-        with open(dest, "w", encoding="utf-8") as f:
-            f.write(text)
+        try:
+            with open(dest, "w", encoding="utf-8") as f:
+                f.write(text)
+        except OSError as e:
+            print(f"Could not write report to {dest}: {e}", file=sys.stderr)
+            return 1
         print(f"Diagnostic report written to {dest}")
     else:
         print(text)
@@ -635,8 +733,8 @@ def cmd_dirs(args, base):
     q = f"?path={urllib.parse.quote(args.path)}" if args.path else ""
     code, d = api("GET", f"/api/library/browse{q}", base)
     if out(d, args.json):
-        return 0
-    if not isinstance(d, dict) or not d.get("ok", True):
+        return 0 if code < 400 else 1
+    if code >= 400 or not isinstance(d, dict) or not d.get("ok", True):
         print(f"Browse failed ({code}): {d.get('error') if isinstance(d, dict) else d}", file=sys.stderr)
         return 1
     print(f"{d.get('path')}:")

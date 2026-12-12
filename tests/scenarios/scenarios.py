@@ -59,10 +59,11 @@ SCENARIOS = [
 
     # ── Filters, each on its own ─────────────────────────────────────────────
     ("grace-blocks-all", base(GRACE_PERIOD_DAYS=3650), {"movies": "none", "episodes": "none"}),
-    ("imdb-cutoff", base(MAX_IMDB_RATING=6.0), {"movies": "some", "episodes": "some"}),
+    ("imdb-cutoff", base(MAX_IMDB_RATING=6.0),
+     {"movies": "some", "episodes": "some", "gone_not": ["Acclaimed", "Running Show"]}),
     ("imdb-cutoff-blocks-all", base(MAX_IMDB_RATING=1.0), {"movies": "none", "episodes": "none"}),
     ("skip-unplayed", base(cap_fraction=0.15, SKIP_UNPLAYED_MOVIES=True),
-     {"movies": "some", "episodes": "some"}),
+     {"movies": "some", "episodes": "some", "gone_not": ["Old Unwatched"]}),
     ("protect-favorites", base(PROTECT_JELLYFIN_FAVORITES=True),
      {"movies": "some", "episodes": "some"}),
 

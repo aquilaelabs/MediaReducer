@@ -187,48 +187,93 @@ def _schema_fingerprint() -> str:
     return _SCHEMA_FINGERPRINT
 
 
+def _schema_statements() -> list[str]:
+    """Split _SCHEMA into individual DDL statements so we can run them inside a
+    single explicit transaction instead of conn.executescript() (which issues an
+    implicit COMMIT before running, breaking atomicity of DROP+CREATE, B47)."""
+    stmts = []
+    buf = []
+    for line in _SCHEMA.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("--"):
+            continue
+        buf.append(line)
+        if stripped.endswith(";"):
+            stmts.append("\n".join(buf))
+            buf = []
+    if buf:
+        stmts.append("\n".join(buf))
+    return stmts
+
+
+_SCHEMA_STATEMENTS = _schema_statements()
+
+
+def _path_identity(path_key: str):
+    """(path_key, st_dev, st_ino) so an externally replaced/unlinked DB file is
+    detected and re-initialized instead of hitting 'no such table' (B80)."""
+    try:
+        st = Path(path_key).stat()
+        return (path_key, st.st_dev, st.st_ino)
+    except OSError:
+        return (path_key, None, None)
+
+
 def _apply_pragmas_and_schema(conn, path_key: str) -> None:
     conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-    if path_key in _initialized:
+    ident = _path_identity(path_key)
+    if ident[1] is not None and ident in _initialized:
         return
     # Double-checked: the fast path above never takes the lock, so already-init
-    # paths (the common case) pay nothing. Only a first connect enters here, and
-    # the lock serializes concurrent first connects so exactly one runs the schema
-    # setup / fingerprint rebuild while the others wait and then see it done.
+    # paths (the common case) pay nothing. Only a first connect (or replaced
+    # file inode) enters here, and the lock serializes concurrent first connects.
     with _init_lock:
-        if path_key in _initialized:
+        ident = _path_identity(path_key)
+        if ident[1] is not None and ident in _initialized:
             return
         # journal_mode=WAL can't run inside a transaction; a fresh connection has
-        # none open. synchronous=NORMAL is the WAL-safe durability level (a crash
-        # can lose the last commit but never corrupts, acceptable for a cache the
-        # next scan/Simulate repopulates).
+        # none open. synchronous=NORMAL is the WAL-safe durability level.
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
-        conn.executescript(_SCHEMA)
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (json.dumps(SCHEMA_VERSION),),
-        )
-        _guard_schema_fingerprint(conn)
-        conn.commit()
-        _initialized.add(path_key)
+        # Run DDL + schema_version + fingerprint rebuild atomically inside one
+        # BEGIN IMMEDIATE transaction (B47: never executescript which commits
+        # DROP TABLE before CREATE TABLE).
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in _SCHEMA_STATEMENTS:
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(SCHEMA_VERSION),),
+            )
+            _guard_schema_fingerprint(conn)
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        new_ident = _path_identity(path_key)
+        if new_ident[1] is not None:
+            # Drop stale inode entries for the same path_key
+            for old in [x for x in _initialized if isinstance(x, tuple) and x[0] == path_key]:
+                _initialized.discard(old)
+            _initialized.add(new_ident)
 
 
 def _guard_schema_fingerprint(conn) -> None:
     """If db.py (the schema + row mapping) changed since this store was written,
     its tables may not match the current column layout. CREATE TABLE IF NOT
     EXISTS won't alter an existing table, so rebuild the code-derived tables from
-    scratch. Runs once per process on the first connect, BEFORE any read, so both
-    the app and the engine are protected. last_cleanup_date (the daily schedule)
-    survives; the rebuilt cache is repopulated by the next scan/Simulate."""
+    scratch inside the caller's BEGIN IMMEDIATE transaction. Runs once per
+    process on the first connect, BEFORE any read. last_cleanup_date survives;
+    code_reset_pending is set so the dashboard reports the wipe (B80)."""
     current = _schema_fingerprint()
     stored = _get_meta_opt(conn, "schema_fingerprint")
     if stored == current:
         return
-    # A brand-new empty store just gets stamped; one that already holds data
-    # written by a different db.py layout is rebuilt. (A store that predates this
-    # guard has no fingerprint but may carry data; code_checksum tells them apart.)
     has_data = _get_meta_opt(conn, "code_checksum") is not _MISSING
     if stored is not _MISSING or has_data:
         kept_date = get_meta(conn, "last_cleanup_date")
@@ -236,13 +281,11 @@ def _guard_schema_fingerprint(conn) -> None:
             conn.execute(f"DROP TABLE IF EXISTS {table}")
         for key in _CODE_DERIVED_META + ("code_checksum",):
             conn.execute("DELETE FROM meta WHERE key=?", (key,))
-        conn.executescript(_SCHEMA)   # recreate the dropped tables at the current layout
+        for stmt in _SCHEMA_STATEMENTS:
+            conn.execute(stmt)
         if kept_date is not None:
             set_meta(conn, "last_cleanup_date", kept_date)
-        # This rebuild empties the data tables but runs outside transaction() (which
-        # is what normally bumps _gen), so advance the generation here too, else an
-        # app that already memoized the pre-rebuild snapshot keeps serving it (the
-        # WAL main-file size may not change to invalidate the file-identity memo).
+        set_meta(conn, "code_reset_pending", True)
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('_gen', '1') "
             "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1")
@@ -616,24 +659,31 @@ def read_snapshot(conn):
 def read_pending_doc(db_path) -> dict:
     """The marked & eligible queue document {schema, entries, plan_config,
     monitor_dirs}, or {} when no plan has been written. Targeted read (queue
-    table + pending meta only) so the frequent pending consults don't drag in the
-    whole movie snapshot."""
+    table + pending meta only) wrapped in a single BEGIN snapshot so multi-table
+    reads are never torn across a concurrent engine commit (B47)."""
     if not Path(db_path).exists():
         return {}
     with connect(db_path) as conn:
-        schema = _get_meta_opt(conn, "pending_schema")
-        if schema is _MISSING:
-            return {}
-        rows = conn.execute("SELECT * FROM queue ORDER BY ord").fetchall()
-        doc = {"schema": schema,
-               "entries": {r["path"]: _queue_row_to_entry(r) for r in rows}}
-        plan_config = _get_meta_opt(conn, "pending_plan_config")
-        if plan_config is not _MISSING:
-            doc["plan_config"] = plan_config
-        monitor_dirs = _get_meta_opt(conn, "pending_monitor_dirs")
-        if monitor_dirs is not _MISSING:
-            doc["monitor_dirs"] = monitor_dirs
-        return doc
+        conn.execute("BEGIN")
+        try:
+            schema = _get_meta_opt(conn, "pending_schema")
+            if schema is _MISSING:
+                return {}
+            rows = conn.execute("SELECT * FROM queue ORDER BY ord").fetchall()
+            doc = {"schema": schema,
+                   "entries": {r["path"]: _queue_row_to_entry(r) for r in rows}}
+            plan_config = _get_meta_opt(conn, "pending_plan_config")
+            if plan_config is not _MISSING:
+                doc["plan_config"] = plan_config
+            monitor_dirs = _get_meta_opt(conn, "pending_monitor_dirs")
+            if monitor_dirs is not _MISSING:
+                doc["monitor_dirs"] = monitor_dirs
+            return doc
+        finally:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
 
 def _compose(conn) -> dict:
@@ -668,12 +718,19 @@ def _compose(conn) -> dict:
 
 
 def read_cache_dict(db_path) -> dict:
-    """The whole store composed as a single dict. Used by the app's memoized read;
-    the engine uses load_cache() (same shape, plus the code guard)."""
+    """The whole store composed as a single dict inside one read snapshot (B47).
+    Used by the app's memoized read; the engine uses load_cache()."""
     if not Path(db_path).exists():
         return {}        # absent store composes to the empty dict; don't create it
     with connect(db_path) as conn:
-        return _compose(conn)
+        conn.execute("BEGIN")
+        try:
+            return _compose(conn)
+        finally:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
 
 def store_is_readable(db_path) -> bool:
@@ -737,7 +794,10 @@ def reset_store(db_path) -> None:
     database that replaces it, since its header salt no longer matches and
     SQLite discards it."""
     with _init_lock:
-        _initialized.discard(str(Path(db_path)))
+        path_str = str(Path(db_path))
+        _initialized.discard(path_str)
+        for old in [x for x in _initialized if isinstance(x, tuple) and x[0] == path_str]:
+            _initialized.discard(old)
         failed = []
         for fp in db_files(db_path):
             try:

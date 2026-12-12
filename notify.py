@@ -320,6 +320,10 @@ _MIN_SEND_INTERVAL_S = 10
 # late — but the queue is bounded so a runaway caller can't grow it without
 # limit. Past the cap the oldest held messages fall off.
 _MAX_HELD_PER_DESTINATION = 20
+# Bounds on retries and merged body size for failed held deliveries (B50).
+_MAX_HELD_RETRIES = 5
+_MAX_HELD_BACKOFF_S = 600
+_MAX_HELD_BODY_CHARS = 3500
 
 # A held message carries no note explaining why it is late. The delay is a
 # MediaReducer implementation detail, and the alert's own content is what the
@@ -330,6 +334,8 @@ _rate_lock = threading.RLock()
 _last_sent = {}     # destination key -> wall-clock seconds of the last delivery
 _held = {}          # destination key -> [(title, body), ...] waiting out a window
 _held_urls = {}     # destination key -> the apprise URL to flush that queue to
+_held_retries = {}  # destination key -> consecutive failed flush count
+_held_next_try = {} # destination key -> earliest wall-clock time for next flush retry
 _flush_timer = None
 _flush_at = None    # wall-clock moment the armed flush timer will fire
 _state_io = None    # (read, write) injected by the app; see set_rate_state_store
@@ -354,46 +360,63 @@ def set_rate_state_store(read_fn, write_fn):
         _state_loaded = False
 
 
-def _load_state_locked():
+def _ensure_state_loaded():
+    """Load persisted send stamps once, performing SQLite I/O outside _rate_lock
+    and marking _state_loaded only after the read completes (B82)."""
     global _state_loaded
-    if _state_loaded:
-        return
-    _state_loaded = True
-    if not _state_io:
-        return
+    with _rate_lock:
+        if _state_loaded:
+            return
+        io_pair = _state_io
+        if not io_pair:
+            _state_loaded = True
+            return
+    loaded = {}
     try:
+        raw = dict(io_pair[0]() or {})
         now = time.time()
-        for key, stamp in dict(_state_io[0]() or {}).items():
+        for key, stamp in raw.items():
             stamp = float(stamp)
-            # A stamp in the future; the clock moved back, or the store was
-            # hand-edited — would strand that destination for as long as the
-            # skew lasts. Treat it as no stamp at all.
             if 0 < stamp <= now:
-                _last_sent[str(key)] = stamp
+                loaded[str(key)] = stamp
     except Exception:
         pass
+    with _rate_lock:
+        if not _state_loaded and _state_io is io_pair:
+            for k, v in loaded.items():
+                _last_sent.setdefault(k, v)
+            _state_loaded = True
 
 
-def _save_state_locked():
+def _snapshot_state_locked():
+    """Capture (write_fn, payload) under _rate_lock so the caller can perform
+    SQLite I/O outside the lock (B82)."""
     if not _state_io:
+        return None, None
+    cutoff = time.time() - _MIN_SEND_INTERVAL_S
+    return _state_io[1], {k: v for k, v in _last_sent.items() if v > cutoff}
+
+
+def _write_state_snapshot(write_fn, payload):
+    if not write_fn:
         return
     try:
-        # Only stamps still inside a window can affect a decision; dropping the
-        # rest keeps this from growing with every destination ever configured.
-        cutoff = time.time() - _MIN_SEND_INTERVAL_S
-        _state_io[1]({k: v for k, v in _last_sent.items() if v > cutoff})
+        write_fn(payload)
     except Exception:
         pass
 
 
 def _cooldown_remaining_locked(key, now):
     last = _last_sent.get(key)
-    if last is None:
-        return 0.0
-    elapsed = now - last
-    if elapsed < 0:
-        return 0.0   # clock moved backwards; don't strand the destination
-    return max(0.0, _MIN_SEND_INTERVAL_S - elapsed)
+    rem = 0.0
+    if last is not None:
+        elapsed = now - last
+        if elapsed >= 0:
+            rem = max(0.0, _MIN_SEND_INTERVAL_S - elapsed)
+    next_try = _held_next_try.get(key)
+    if next_try is not None and next_try > now:
+        rem = max(rem, next_try - now)
+    return rem
 
 
 def cooldown_remaining(cfg):
@@ -403,9 +426,9 @@ def cooldown_remaining(cfg):
     urls = apprise_urls(cfg)
     if not urls:
         return 0.0
+    _ensure_state_loaded()
     now = time.time()
     with _rate_lock:
-        _load_state_locked()
         return min(_cooldown_remaining_locked(_dest_key(u), now) for u in urls)
 
 
@@ -430,20 +453,24 @@ def cooldown_message(seconds):
 
 def _merge_held(messages):
     """Fold everything held for one destination into a single message, so a
-    window delays an alert but never discards one.
-
-    The result is exactly what would have been sent on time — no note about the
-    delay. Why a message is a few seconds late is MediaReducer's problem, not
-    something to spend a line of a phone notification on."""
+    window delays an alert but never discards one. Caps merged body length so
+    retries never grow past provider character limits (B50)."""
     if len(messages) == 1:
-        return messages[0]
+        t, b = messages[0]
+        b = str(b or "")
+        if len(b) > _MAX_HELD_BODY_CHARS:
+            b = b[: _MAX_HELD_BODY_CHARS - 20].rstrip() + "\n… (truncated)"
+        return t, b
     parts = []
     for title, body in messages:
         # Strip the shared "MediaReducer; " prefix; it becomes the heading of
         # the merged message instead of repeating on every section.
         head = re.sub(r"^\s*MediaReducer\s*[—–-]\s*", "", str(title or "")).strip()
         parts.append(f"{head}\n{body}" if head else str(body))
-    return (f"MediaReducer — {len(messages)} alerts", "\n\n---\n\n".join(parts))
+    merged = "\n\n---\n\n".join(parts)
+    if len(merged) > _MAX_HELD_BODY_CHARS:
+        merged = merged[: _MAX_HELD_BODY_CHARS - 20].rstrip() + "\n… (truncated)"
+    return (f"MediaReducer — {len(messages)} alerts", merged)
 
 
 def _arm_flush_locked(now):
@@ -468,7 +495,7 @@ def _arm_flush_locked(now):
 
 def _flush_held():
     """Deliver everything whose window has opened — one merged message per
-    destination — then re-arm for whatever is still waiting."""
+    destination — then re-arm with bounded retries and exponential backoff (B50)."""
     global _flush_timer, _flush_at
     due = []
     now = time.time()
@@ -480,25 +507,54 @@ def _flush_held():
                 continue
             messages = _held.pop(key, [])
             url = _held_urls.pop(key, None)
+            _held_next_try.pop(key, None)
             if url and messages:
                 _last_sent[key] = now   # reserve before sending, as in _deliver
                 due.append((key, url, _merge_held(messages)))
-        _save_state_locked()
+        write_fn, payload = _snapshot_state_locked()
         _arm_flush_locked(now)
+    _write_state_snapshot(write_fn, payload)
     for key, url, (title, body) in due:
         try:
             sent, _detail = _send_now([url], title, body)
         except Exception:   # pragma: no cover - defensive
             sent = False
-        if not sent:
-            # "Delayed but never dropped" has to survive the send failing too:
-            # the merged alert goes back on hold (the reservation above stands,
-            # so the retry waits out one cooldown rather than hammering a dead
-            # endpoint) and the timer re-arms for it.
-            with _rate_lock:
-                _held.setdefault(key, []).append((title, body))
-                _held_urls.setdefault(key, url)
-                _arm_flush_locked(time.time())
+        with _rate_lock:
+            if sent:
+                _held_retries.pop(key, None)
+                _held_next_try.pop(key, None)
+            else:
+                retries = _held_retries.get(key, 0) + 1
+                if retries <= _MAX_HELD_RETRIES:
+                    _held_retries[key] = retries
+                    backoff = min(_MAX_HELD_BACKOFF_S, _MIN_SEND_INTERVAL_S * (2 ** (retries - 1)))
+                    finish_ts = time.time()
+                    _last_sent[key] = finish_ts
+                    _held_next_try[key] = finish_ts + backoff
+                    queue = _held.setdefault(key, [])
+                    queue.append((title, body))
+                    del queue[:-_MAX_HELD_PER_DESTINATION]
+                    _held_urls.setdefault(key, url)
+                    _arm_flush_locked(finish_ts)
+                else:
+                    # Permanently unreachable destination: drop after bounded retries
+                    # rather than leaking daemon threads in a permanent hot loop.
+                    _held_retries.pop(key, None)
+                    _held_next_try.pop(key, None)
+
+
+def _redact_error_text(err: str, urls) -> str:
+    """Scrub destination URLs and credentials from error strings before they
+    surface to /api/notify/test callers (B82)."""
+    msg = str(err or "").strip()
+    if not msg:
+        return ""
+    for u in urls or ():
+        s = str(u or "").strip()
+        if s:
+            msg = msg.replace(s, "[redacted-url]")
+    msg = re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>]+", "[redacted-url]", msg)
+    return msg
 
 
 # ── Delivery ────────────────────────────────────────────────────────────────
@@ -543,7 +599,7 @@ def _send_now(urls, title, body):
         return False, f"timed out after {_SEND_TIMEOUT_S}s"
     if result.get("ok"):
         return True, f"sent to {added} destination(s)"
-    return False, result.get("err") or "delivery failed (endpoint rejected the message)"
+    return False, _redact_error_text(result.get("err"), urls) or "delivery failed (endpoint rejected the message)"
 
 
 def _deliver(urls, title, body, *, hold=True):
@@ -560,9 +616,9 @@ def _deliver(urls, title, body, *, hold=True):
     if not urls:
         return False, "no destinations configured"
 
+    _ensure_state_loaded()
     now = time.time()
     with _rate_lock:
-        _load_state_locked()
         ready, waiting, wait_for = [], [], 0.0
         for u in urls:
             remaining = _cooldown_remaining_locked(_dest_key(u), now)
@@ -584,7 +640,8 @@ def _deliver(urls, title, body, *, hold=True):
         # that gap would put a second message inside the same window.
         for u in ready:
             _last_sent[_dest_key(u)] = now
-        _save_state_locked()
+        write_fn, payload = _snapshot_state_locked()
+    _write_state_snapshot(write_fn, payload)
 
     if not ready:
         if hold:
@@ -940,7 +997,7 @@ def build_run_message(cfg, report):
     if not debug:
         body_parts.append(_mode_note(
             cfg, dates=bool(marked_total) or bool(report.get("marked_items")),
-            deleted_now=bool(deleted)))
+            deleted_now=bool(deleted or seasons_deleted)))
 
     if _bool(cfg, "NOTIFY_SHOW_MOVIES"):
         body_parts.extend(_movie_name_blocks(report, debug, armed=armed))
@@ -1065,35 +1122,42 @@ def _dispatch_built(cfg, built, none_detail):
 
 def dispatch_run_report(cfg, report):
     """Build and deliver a run-summary notification. Returns (ok, detail);
-    (False, 'disabled'/'nothing to report') when nothing is sent."""
-    return _dispatch_built(cfg, build_run_message(cfg, report), "nothing to report")
+    (False, 'disabled'/'nothing to report') when nothing is sent. Never raises."""
+    try:
+        return _dispatch_built(cfg, build_run_message(cfg, report), "nothing to report")
+    except Exception:
+        return False, "could not build notification"
 
 
 def dispatch_marked_changes(cfg, *, new_items, marked_total, redated=False):
-    """Deliver the "more movies were marked" alert for a 15-minute check."""
-    return _dispatch_built(
-        cfg, build_marked_change_message(cfg, new_items=new_items, marked_total=marked_total,
-                                         redated=redated),
-        "nothing to report")
+    """Deliver the "more movies were marked" alert for a 15-minute check. Never raises."""
+    try:
+        return _dispatch_built(
+            cfg, build_marked_change_message(cfg, new_items=new_items, marked_total=marked_total,
+                                             redated=redated),
+            "nothing to report")
+    except Exception:
+        return False, "could not build notification"
 
 
 def dispatch_low_space(cfg, *, free_gb, redline_gb, margin_gb, items=None):
-    """Deliver the approaching-Redline low-space warning."""
-    return _dispatch_built(
-        cfg, build_low_space_message(cfg, free_gb=free_gb, redline_gb=redline_gb,
-                                     margin_gb=margin_gb, items=items),
-        "nothing to report")
+    """Deliver the approaching-Redline low-space warning. Never raises."""
+    try:
+        return _dispatch_built(
+            cfg, build_low_space_message(cfg, free_gb=free_gb, redline_gb=redline_gb,
+                                         margin_gb=margin_gb, items=items),
+            "nothing to report")
+    except Exception:
+        return False, "could not build notification"
 
 
 def dispatch_error(cfg, message="", *, stage="", issues=None, names=()):
-    """Deliver a run-failure alert (a nonzero engine exit the app caught).
-
-    Gated on NOTIFY_ENABLED and NOTIFY_ON_ERROR. With that toggle off a failed
-    run says NOTHING — there is no summary to fall back to, because a run that
-    stopped has no result to report.
-    """
-    if not _bool(cfg, "NOTIFY_ENABLED") or not _bool(cfg, "NOTIFY_ON_ERROR"):
-        return False, "disabled"
-    title, body = build_error_message(cfg, message=message, stage=stage, issues=issues,
-                                      names=names)
-    return _deliver(apprise_urls(cfg), title, body)
+    """Deliver a run-failure alert (a nonzero engine exit the app caught). Never raises."""
+    try:
+        if not _bool(cfg, "NOTIFY_ENABLED") or not _bool(cfg, "NOTIFY_ON_ERROR"):
+            return False, "disabled"
+        title, body = build_error_message(cfg, message=message, stage=stage, issues=issues,
+                                          names=names)
+        return _deliver(apprise_urls(cfg), title, body)
+    except Exception:
+        return False, "could not build notification"
