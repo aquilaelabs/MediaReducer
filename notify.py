@@ -32,10 +32,12 @@ Assistant, and ~100 others). Each assembler is independent and fail-soft: one
 malformed field is skipped, the rest still send.
 """
 import hashlib
+import ipaddress
 import re
+import socket
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import run_issues  # the shared warning/failure vocabulary
 
@@ -143,7 +145,7 @@ def _telegram_urls(cfg):
     token = _s(cfg, "NOTIFY_TELEGRAM_BOT_TOKEN")
     chat = _s(cfg, "NOTIFY_TELEGRAM_CHAT_ID")
     if token and chat:
-        return [f"tgram://{token}/{chat}"]
+        return [f"tgram://{quote(token, safe=':')}/{quote(chat, safe='')}"]
     return []
 
 
@@ -161,7 +163,7 @@ def _pushover_urls(cfg):
     user = _s(cfg, "NOTIFY_PUSHOVER_USER_KEY")
     token = _s(cfg, "NOTIFY_PUSHOVER_TOKEN")
     if user and token:
-        return [f"pover://{user}@{token}"]
+        return [f"pover://{quote(user, safe='')}@{quote(token, safe='')}"]
     return []
 
 
@@ -181,15 +183,16 @@ def _ntfy_urls(cfg):
     topic = _s(cfg, "NOTIFY_NTFY_TOPIC")
     if not topic:
         return []
+    enc_topic = quote(topic, safe="")
     server = _s(cfg, "NOTIFY_NTFY_SERVER")
     if not server:
         # No server → the public ntfy.sh service.
-        return [f"ntfy://{topic}"]
+        return [f"ntfy://{enc_topic}"]
     host, secure = _host_and_secure(server)
     if not host:
-        return [f"ntfy://{topic}"]
+        return [f"ntfy://{enc_topic}"]
     scheme = "ntfys" if secure else "ntfy"
-    return [f"{scheme}://{host}/{topic}"]
+    return [f"{scheme}://{host}/{enc_topic}"]
 
 
 def _gotify_urls(cfg):
@@ -201,7 +204,54 @@ def _gotify_urls(cfg):
     if not host:
         return []
     scheme = "gotifys" if secure else "gotify"
-    return [f"{scheme}://{host}/{token}"]
+    return [f"{scheme}://{host}/{quote(token, safe='')}"]
+
+
+# Apprise schemes that execute arbitrary local/HTTP-verb requests and must not
+# be reachable via custom notification URLs (B44: prevents SSRF to loopback /
+# cloud metadata / arbitrary HTTP verb + custom header injection).
+_BLOCKED_NOTIFY_SCHEMES = frozenset({
+    "file",
+    "get", "gets", "post", "posts", "put", "puts",
+    "delete", "deletes", "patch", "patches", "head", "heads",
+})
+_BLOCKED_NOTIFY_HOSTS = frozenset({
+    "localhost", "localhost.localdomain", "metadata.google.internal",
+    "metadata.goog", "instance-data",
+})
+
+
+def _is_blocked_ip(addr_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr_str.strip("[]").split("%", 1)[0])
+    except ValueError:
+        return False
+    return bool(ip.is_loopback or ip.is_link_local or ip.is_unspecified)
+
+
+def _is_safe_notify_url(url: str, *, resolve_dns: bool = False) -> tuple[bool, str]:
+    """Validate that a notification URL does not use blocked schemes or target
+    loopback, link-local, or cloud metadata endpoints (B44)."""
+    raw = str(url or "").strip()
+    if not raw or "://" not in raw:
+        return False, "invalid notification URL"
+    parts = urlsplit(raw)
+    scheme = (parts.scheme or "").lower()
+    if scheme in _BLOCKED_NOTIFY_SCHEMES:
+        return False, f"disallowed notification scheme '{scheme}://'"
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if host:
+        if host in _BLOCKED_NOTIFY_HOSTS or host.endswith(".localhost") or _is_blocked_ip(host):
+            return False, f"disallowed notification host '{host}'"
+        if resolve_dns:
+            try:
+                infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+                for info in infos:
+                    if _is_blocked_ip(info[4][0]):
+                        return False, f"notification host '{host}' resolves to a restricted address"
+            except OSError:
+                pass
+    return True, ""
 
 
 def _custom_urls(cfg):
@@ -210,7 +260,15 @@ def _custom_urls(cfg):
         raw = raw.replace("\r", "\n").split("\n")
     if not isinstance(raw, (list, tuple)):
         return []
-    return [str(u).strip() for u in raw if str(u).strip()]
+    out = []
+    for u in raw:
+        s = str(u).strip()
+        if not s:
+            continue
+        ok, _reason = _is_safe_notify_url(s, resolve_dns=False)
+        if ok:
+            out.append(s)
+    return out
 
 
 _ASSEMBLERS = (
@@ -456,14 +514,19 @@ def _send_now(urls, title, body):
 
     ap = apprise.Apprise()
     added = 0
+    blocked_reason = ""
     for u in urls:
+        safe, why = _is_safe_notify_url(u, resolve_dns=True)
+        if not safe:
+            blocked_reason = blocked_reason or why
+            continue
         try:
             if ap.add(u):
                 added += 1
         except Exception:
             continue
     if not added:
-        return False, "no valid destinations (check the service URLs/tokens)"
+        return False, blocked_reason or "no valid destinations (check the service URLs/tokens)"
 
     result = {}
 

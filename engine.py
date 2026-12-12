@@ -582,10 +582,10 @@ def _path_under_or_same(path, root):
 def _radarr_json(path, timeout=20):
     if not RADARR_URL or not RADARR_API_KEY:
         return None
-    url = f"{RADARR_URL.rstrip('/')}{path}"
+    url = shared.require_http_url(f"{RADARR_URL.rstrip('/')}{path}")
     req = urllib.request.Request(url, headers={"X-Api-Key": RADARR_API_KEY})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
+        raw = shared.read_bounded(resp).decode("utf-8")
         return json.loads(raw) if raw else None
 
 
@@ -1587,9 +1587,9 @@ def _item_provider_ids(item):
 
 def tautulli_api(cmd, **params):
     params.update({"apikey": TAUTULLI_API_KEY, "cmd": cmd})
-    url = f"{TAUTULLI_URL.rstrip('/')}/api/v2?{urllib.parse.urlencode(params)}"
+    url = shared.require_http_url(f"{TAUTULLI_URL.rstrip('/')}/api/v2?{urllib.parse.urlencode(params)}")
     with urllib.request.urlopen(url, timeout=60) as response:
-        raw = response.read().decode("utf-8")
+        raw = shared.read_bounded(response).decode("utf-8")
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
@@ -1604,17 +1604,27 @@ def tautulli_api(cmd, **params):
 
 def http_request(method, url, headers=None):
     """Generic HTTP helper for Radarr API calls (bodyless GET/DELETE)."""
+    url = shared.require_http_url(url)
     req = urllib.request.Request(url, method=method)
     if headers:
         for k, v in headers.items():
             req.add_header(k, v)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
-            return resp.status, json.loads(raw) if raw else {}
+            raw = shared.read_bounded(resp).decode("utf-8", "replace")
+            try:
+                return resp.status, json.loads(raw) if raw else {}
+            except ValueError:
+                return resp.status, {"_raw": raw[:200]}
     except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8")
-        return e.code, json.loads(raw) if raw else {}
+        try:
+            raw = shared.read_bounded(e).decode("utf-8", "replace")
+        except Exception:
+            raw = ""
+        try:
+            return e.code, json.loads(raw) if raw else {}
+        except ValueError:
+            return e.code, {"_raw": raw[:200]}
 
 
 def _movie_folder_name(path_value):
@@ -2167,6 +2177,9 @@ def _load_config_from_file():
     # effective bool so an absent key and an explicit false compare equal.
     MOVIE_CLEANUP_ENABLED = _coerce_config_bool(_c["MOVIE_CLEANUP_ENABLED"]) if "MOVIE_CLEANUP_ENABLED" in _c else False
     _PLAN_CONFIG_RAW["MOVIE_CLEANUP_ENABLED"] = MOVIE_CLEANUP_ENABLED
+    _PLAN_CONFIG_RAW["TV_CLEANUP_ENABLED"] = (
+        _coerce_config_bool(_c["TV_CLEANUP_ENABLED"]) if "TV_CLEANUP_ENABLED" in _c else False
+    )
 
     # SCORE_BALANCE is the only scoring knob; unknown keys are ignored.
     if "SCORE_BALANCE" in _c: SCORE_BALANCE = _num("SCORE_BALANCE", _c["SCORE_BALANCE"], default=SCORE_BALANCE)
@@ -2361,7 +2374,9 @@ _PLAN_CONFIG_KEYS = (
     "HEADROOM_GB", "REDLINE_GB", "REDLINE_ONLY_MODE", "MAX_LIBRARY_GB",
     "GRACE_PERIOD_DAYS", "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES",
     "MAX_IMDB_RATING", "SCORE_BALANCE", "NEAR_TIE_PTS", "QUALITY_BIAS",
-    "MAX_STALENESS_MONTHS", "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED", "_SCORING_CURVES",
+    "MAX_STALENESS_MONTHS", "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED",
+    "TV_CLEANUP_ENABLED", "TV_SEASON_ELIGIBILITY", "TV_MAX_SEASON_EPISODES",
+    "TV_WATCH_WEIGHT", "TV_SERIES_WATCH_BUMP", "_SCORING_CURVES",
 )
 # Raw config values for those keys, captured verbatim at config load so the
 # stamp and the app compare like with like (both sides read config.json).
@@ -2861,7 +2876,8 @@ def ensure_imdb_ratings():
     if needs_download:
         log(f"Downloading IMDB ratings dataset from {IMDB_RATINGS_URL} ...")
         try:
-            with urllib.request.urlopen(IMDB_RATINGS_URL, timeout=120) as resp:
+            imdb_url = shared.require_http_url(IMDB_RATINGS_URL)
+            with urllib.request.urlopen(imdb_url, timeout=120) as resp:
                 gz_data = resp.read(_IMDB_GZ_MAX_BYTES + 1)
             log(f"Download complete ({len(gz_data) / 1_000_000:.1f} MB). Extracting...")
             tsv_data = _bounded_gunzip(gz_data)
@@ -2925,11 +2941,12 @@ def plex_request(path, timeout=15):
     if not PLEX_URL or not PLEX_TOKEN:
         return None, None
     sep = "&" if "?" in path else "?"
-    url = f"{PLEX_URL.rstrip('/')}{path}{sep}X-Plex-Token={PLEX_TOKEN}"
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    url = f"{PLEX_URL.rstrip('/')}{path}{sep}X-Plex-Token={urllib.parse.quote(str(PLEX_TOKEN), safe='')}"
     try:
+        url = shared.require_http_url(url)
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+            return resp.status, json.loads(shared.read_bounded(resp).decode("utf-8"))
     except Exception as e:
         log(f"WARN Plex API error | path={path} | error={e}")
         return None, None
@@ -2990,7 +3007,8 @@ def fetch_protected_paths():
     wanted = _protected_name_set(PROTECTED_COLLECTIONS)
     paths, keys, imdb_ids, tmdb_ids, matched = set(), set(), set(), set(), set()
     for section_id in section_ids:
-        status, data = plex_request(f"/library/sections/{section_id}/collections")
+        sec_q = urllib.parse.quote(str(section_id), safe="")
+        status, data = plex_request(f"/library/sections/{sec_q}/collections")
         if not status or status != 200 or not data:
             _abort_api_failure("Plex stopped answering while checking protected collections. Nothing "
                                "was deleted. Check that Plex is running, then run again.",
@@ -3005,7 +3023,8 @@ def fetch_protected_paths():
             if not coll_key:
                 continue
             matched.add(str(coll.get("title")))
-            status2, data2 = plex_request(f"/library/collections/{coll_key}/children")
+            coll_q = urllib.parse.quote(str(coll_key), safe="")
+            status2, data2 = plex_request(f"/library/collections/{coll_q}/children")
             if not status2 or status2 != 200 or not data2:
                 _abort_api_failure(
                     "Plex stopped answering while checking protected collections. Nothing "
@@ -3024,7 +3043,8 @@ def fetch_protected_paths():
                 if (not item_paths or (not item_imdbs and not item_tmdbs)) and rk:
                     # Some Plex versions omit Media/Part or Guid in the collection listing;
                     # fetch the item directly to get its file path and provider IDs.
-                    s3, d3 = plex_request(f"/library/metadata/{rk}")
+                    rk_q = urllib.parse.quote(str(rk), safe="")
+                    s3, d3 = plex_request(f"/library/metadata/{rk_q}")
                     if s3 != 200 or not d3:
                         if not item_paths:
                             _abort_api_failure("Plex stopped answering while checking protected collections. Nothing "
@@ -3072,10 +3092,11 @@ def fetch_protected_paths():
 def radarr_lookup_movie(tmdb_id, title):
     """Find a Radarr movie by TMDB ID, aborting on API failures."""
     headers = {"X-Api-Key": RADARR_API_KEY}
+    tmdb_q = urllib.parse.quote(str(tmdb_id), safe="")
     try:
         status, data = http_request(
             "GET",
-            f"{RADARR_URL.rstrip('/')}/api/v3/movie?tmdbId={tmdb_id}",
+            f"{RADARR_URL.rstrip('/')}/api/v3/movie?tmdbId={tmdb_q}",
             headers=headers,
         )
     except Exception as e:
@@ -3108,10 +3129,11 @@ def radarr_delete(tmdb_id, title, movie=None):
     headers = {"X-Api-Key": RADARR_API_KEY}
 
     if movie is None:
+        tmdb_q = urllib.parse.quote(str(tmdb_id), safe="")
         try:
             status, data = http_request(
                 "GET",
-                f"{RADARR_URL.rstrip('/')}/api/v3/movie?tmdbId={tmdb_id}",
+                f"{RADARR_URL.rstrip('/')}/api/v3/movie?tmdbId={tmdb_q}",
                 headers=headers,
             )
         except Exception as e:
@@ -3136,9 +3158,10 @@ def radarr_delete(tmdb_id, title, movie=None):
         return False
 
     try:
+        rid_q = urllib.parse.quote(str(radarr_id), safe="")
         del_status, _ = http_request(
             "DELETE",
-            f"{RADARR_URL.rstrip('/')}/api/v3/movie/{radarr_id}?deleteFiles=false&addImportExclusion=false",
+            f"{RADARR_URL.rstrip('/')}/api/v3/movie/{rid_q}?deleteFiles=false&addImportExclusion=false",
             headers=headers,
         )
     except Exception as e:
@@ -3523,14 +3546,14 @@ def _jellyfin_request(path, params=None, timeout=30):
     if not base:
         raise RuntimeError("JELLYFIN_URL is not configured.")
     query = ("?" + urllib.parse.urlencode(params)) if params else ""
-    url = f"{base}/{path.lstrip('/')}{query}"
+    url = shared.require_http_url(f"{base}/{path.lstrip('/')}{query}")
     req = urllib.request.Request(url, headers={
         "Authorization": f'MediaBrowser Token="{JELLYFIN_API_KEY}"',
         "X-Emby-Token": JELLYFIN_API_KEY,
         "Accept": "application/json",
     })
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
+        raw = shared.read_bounded(resp).decode("utf-8")
     try:
         return json.loads(raw) if raw else {}
     except json.JSONDecodeError:
@@ -3602,13 +3625,15 @@ def _jellyfin_boxset_children(box_id, user_id):
         user_ids = [user_id]
     else:
         user_ids = []
+    box_q = urllib.parse.quote(str(box_id), safe="")
     for uid in user_ids:
-        attempts.append((f"Collections/{box_id}/Items",
+        uid_q = urllib.parse.quote(str(uid), safe="")
+        attempts.append((f"Collections/{box_q}/Items",
                          {"UserId": uid, "IncludeItemTypes": "Movie", "Fields": fields}))
-        attempts.append((f"Users/{uid}/Items",
+        attempts.append((f"Users/{uid_q}/Items",
                          {"ParentId": box_id, "Recursive": "true", "IncludeItemTypes": "Movie", "Fields": fields}))
-        attempts.append((f"Users/{uid}/Items", {"ParentId": box_id, "Fields": fields}))
-    attempts.append((f"Collections/{box_id}/Items",
+        attempts.append((f"Users/{uid_q}/Items", {"ParentId": box_id, "Fields": fields}))
+    attempts.append((f"Collections/{box_q}/Items",
                      {"IncludeItemTypes": "Movie", "Fields": fields}))
     attempts.append(("Items",
                      {"ParentId": box_id, "Recursive": "true", "IncludeItemTypes": "Movie", "Fields": fields}))

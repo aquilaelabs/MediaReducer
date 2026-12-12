@@ -874,8 +874,11 @@ def _config_file_issues(saved: dict) -> list[dict]:
             v = saved[key]
             if not isinstance(v, str):
                 bad(key, "must be a URL string (may be blank)")
-            elif v.strip() and not urlparse(_normalize_service_url(v)).netloc:
-                bad(key, "must be a valid URL, or blank")
+            elif v.strip():
+                norm_u = _normalize_service_url(v)
+                parsed_u = urlparse(norm_u)
+                if parsed_u.scheme.lower() not in ("http", "https") or not parsed_u.netloc:
+                    bad(key, "must be a valid http(s) URL, or blank")
     for key in ("TAUTULLI_API_KEY", "PLEX_TOKEN", "RADARR_API_KEY", "SONARR_API_KEY", "JELLYFIN_API_KEY"):
         if key in saved and not isinstance(saved[key], str):
             bad(key, "must be a string (may be blank)")
@@ -2930,9 +2933,12 @@ def run_summary_sync(timeout: int = 600, *, defer_reconcile: bool = False) -> tu
         with _run_lock:
             _summary_active = False
             # Consume a summary queued while this sync one held the flag —
-            # run_summary() answered its caller "queued", so it must actually happen.
-            queued = _summary_queued and not _run_active
-            _summary_queued = False
+            # EXCEPT when defer_reconcile=True (the caller is handing straight
+            # off to run_script(); starting run_summary() here would steal
+            # _summary_active and drop a Redline/manual run, B37).
+            queued = _summary_queued and not _run_active and not defer_reconcile
+            if queued:
+                _summary_queued = False
         _restart_schedule_clock()
         if queued:
             run_summary()
@@ -3174,6 +3180,7 @@ _IMDB_TSV_MAX_BYTES = 512 * 1024 * 1024
 def _download_imdb_gz(url: str) -> bytes:
     """Fetch and decompress the ratings archive with hard size caps on both
     the download and its decompressed output."""
+    url = shared.require_http_url(url)
     with urllib.request.urlopen(url, timeout=120) as resp:
         gz_data = resp.read(_IMDB_GZ_MAX_BYTES + 1)
     if len(gz_data) > _IMDB_GZ_MAX_BYTES:
@@ -5076,11 +5083,16 @@ def _tv_season_plan(tv_rows: list, cfg: dict, now: float | None = None) -> dict:
     return {"order": order, "excluded": excluded}
 
 
+_store_reset_epoch = 0
+
+
 def _refresh_tv_inventory(cfg: dict) -> int | None:
     """Fetch the media servers' TV inventory and replace the snapshot's TV
     rows. Returns the row count, or None when nothing was fetched (not
     configured / no answer) — in which case the stored rows are LEFT ALONE,
     so a server blip doesn't empty the TV view it filled yesterday."""
+    with _run_lock:
+        start_epoch = _store_reset_epoch
     rows = _tv_inventory_rows(cfg)
     if rows is None:
         return None
@@ -5088,8 +5100,13 @@ def _refresh_tv_inventory(cfg: dict) -> int | None:
         _resolve_tv_scope(rows, cfg)
         _annotate_tv_watch(rows, cfg)
         _annotate_tv_imdb(rows)
-    with db.transaction(db_path()) as conn:
-        db.replace_tv_series(conn, rows)
+    with _run_lock:
+        # B49: If a reset or cache clear occurred while we were fetching over
+        # HTTP, discard the stale inventory instead of resurrecting deleted rows.
+        if _store_reset_epoch != start_epoch:
+            return None
+        with db.transaction(db_path()) as conn:
+            db.replace_tv_series(conn, rows)
     return len(rows)
 
 
@@ -5682,6 +5699,7 @@ def _run_tv_cleanup_pass(cfg: dict, *, execute: bool, immediate: bool = False,
             _new_marked_bytes += int(e.get("size_bytes") or 0)
 
     if execute:
+        _held_delay_bytes = 0
         # Plan order (worst-kept first), never dict order.
         for e in plan["order"]:
             # Stop means stop: the engine's Stop button fires while THIS loop
@@ -5704,21 +5722,16 @@ def _run_tv_cleanup_pass(cfg: dict, *, execute: bool, immediate: bool = False,
                                               m.get("delay_days") or delay)
                 if not due_on or today < due_on:
                     report["held_by_delay"] += 1
+                    _held_delay_bytes += int(m.get("size_bytes") or e.get("size_bytes") or 0)
                     continue
             if _delete_tv_season(cfg, e, report):
                 del marked[k]
                 _gone_keys.add(k)
-        # The share was stamped from PRE-deletion disk numbers; the engine
-        # measures AFTER these deletions and would subtract the freed bytes a
-        # second time. Re-stamp with only the share still PENDING (marked,
-        # not yet deleted), so the two executors cover the deficit once.
-        # A VANISHED season leaves the pending share too: it was priced in at
-        # its server-reported size, frees nothing, and its mark is cleared —
-        # leaving its claim standing would have the engine subtract bytes no
-        # season will ever free.
-        if report["freed_bytes"] or report["vanished_bytes"]:
-            _stamp_tv_share(max(0, pool["tv_share_bytes"] - report["freed_bytes"]
-                                - report["vanished_bytes"]))
+        # B41: Re-stamp tv_share as ONLY the sum of size_bytes of still-pending
+        # delay-held seasons. Deleted, vanished, or skipped/partial seasons will
+        # not be freed by the TV side, so leaving their claim stamped would block
+        # movie cleanup from covering the remaining deficit.
+        _stamp_tv_share(_held_delay_bytes)
 
     # The order the engine merges minutes from now, minus the seasons this
     # pass just freed: their files are gone and the fresh disk numbers already
@@ -6159,6 +6172,7 @@ def _json_request(url: str, headers: dict | None = None, timeout: int = 15,
     """One JSON round-trip. GET by default; pass method/payload for the write
     calls (Sonarr season unmonitor, rescan command). An empty response body
     reads as None."""
+    url = shared.require_http_url(url)
     hdrs = dict(headers or {})
     data = None
     if payload is not None:
@@ -6166,7 +6180,7 @@ def _json_request(url: str, headers: dict | None = None, timeout: int = 15,
         hdrs.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, headers=hdrs, data=data, method=method)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
+        raw = shared.read_bounded(resp).decode("utf-8")
         return json.loads(raw) if raw else None
 
 
@@ -6276,6 +6290,7 @@ def _servarr_app_at(probe_url: str) -> str | None:
     probe URL's base, and the *arr probes carry their key in a header."""
     base = probe_url.split("/api/", 1)[0].rstrip("/") + "/"
     try:
+        base = shared.require_http_url(base)
         req = urllib.request.Request(base, headers={"Accept": "text/html"})
         with urllib.request.urlopen(req, timeout=4) as resp:
             page = resp.read(65536).decode("utf-8", "replace")
@@ -6432,17 +6447,54 @@ _MEDIA_FP_LOCK = threading.Lock()
 # failure or a down server never wipes an active verdict) and replayed only
 # while its server stays enabled (deselecting Jellyfin retires its verdict).
 _MEDIA_PATH_VERDICT = {"sig": None, "servers": {}}
+_MEDIA_PATH_VERDICT_LOCK = threading.Lock()
+_VERDICT_CAPTURE = threading.local()
+
+
+@contextlib.contextmanager
+def _capture_verdict_updates():
+    """Capture media-path verdict updates in a thread-local buffer instead of
+    mutating global _MEDIA_PATH_VERDICT (used by unsaved /api/config/check and
+    pre-validation api_save_config probes, B35/B49)."""
+    prev = getattr(_VERDICT_CAPTURE, "buf", None)
+    buf = {"sig": None, "servers": {}}
+    _VERDICT_CAPTURE.buf = buf
+    try:
+        yield buf
+    finally:
+        _VERDICT_CAPTURE.buf = prev
+
+
+def _commit_captured_verdict(buf: dict | None) -> None:
+    if not buf:
+        return
+    with _MEDIA_PATH_VERDICT_LOCK:
+        for name, slot in (buf.get("servers") or {}).items():
+            _MEDIA_PATH_VERDICT["servers"][name] = slot
+        if buf.get("sig") is not None:
+            _MEDIA_PATH_VERDICT["sig"] = buf["sig"]
 
 
 def _monitor_dirs_signature(cfg: dict | None = None) -> str:
-    """Normalization-invariant signature of the monitored paths: the SAME
-    normalization a save applies, deduped and sorted — a posted form whose
-    dirs normalize to the saved value must never read as a change (that would
-    re-probe, and re-judge the media paths, on saves that changed nothing)."""
+    """Normalization-invariant signature of monitored paths AND media-server
+    inputs that affect wrong-library path matching (B35: changing server URLs,
+    keys, enabled toggles, or extensions must re-run _judge_media_paths)."""
     cfg = cfg or load_config()
-    dirs = {_normalize_library_path(d) for d in (cfg.get("MONITOR_DIRS") or [])
-            if str(d or "").strip()}
-    return json.dumps(sorted(d for d in dirs if d))
+    dirs = sorted({d for d in (_normalize_library_path(x) for x in (cfg.get("MONITOR_DIRS") or [])
+                               if str(x or "").strip()) if d})
+    conn = _effective_connection_values(cfg)
+    exts = sorted({str(e).strip().lower() for e in (cfg.get("MOVIE_EXTENSIONS") or []) if str(e).strip()})
+    payload = {
+        "dirs": dirs,
+        "use_plex": bool(cfg.get("USE_PLEX")),
+        "use_jellyfin": bool(cfg.get("USE_JELLYFIN")),
+        "tautulli_url": conn.get("tautulli_url") or "",
+        "tautulli_key": conn.get("tautulli_key") or "",
+        "jellyfin_url": conn.get("jellyfin_url") or "",
+        "jellyfin_key": conn.get("jellyfin_key") or "",
+        "exts": exts,
+    }
+    return json.dumps(payload, sort_keys=True)
 
 
 def _media_fingerprint_index() -> dict:
@@ -8509,13 +8561,19 @@ def _judge_media_paths(*, pre, use_plex, use_jellyfin, tautulli_connected,
         nonlocal _judged_any
         if media_path_compatibility and media_path_compatibility[-1].get("server") == _name:
             _c = media_path_compatibility[-1]
-            _MEDIA_PATH_VERDICT["servers"][_name] = {
+            slot = {
                 "compat": dict(_c),
                 "errors": list(errors[_e0:]),
                 "warnings": list(warnings[_w0:]),
                 "blocker": bool(_c.get("checked") and not _c.get("ok")),
                 "at": time.time(),
             }
+            _buf = getattr(_VERDICT_CAPTURE, "buf", None)
+            if _buf is not None:
+                _buf["servers"][_name] = slot
+            else:
+                with _MEDIA_PATH_VERDICT_LOCK:
+                    _MEDIA_PATH_VERDICT["servers"][_name] = slot
             _judged_any = True
 
     # One judgement, run per connected server. The messages are identical apart
@@ -8581,10 +8639,12 @@ def _judge_media_paths(*, pre, use_plex, use_jellyfin, tautulli_connected,
     # or it was down) keeps showing its RETAINED verdict — otherwise one
     # hiccup would flap an active error to "no problem" for exactly one
     # response and back on the next probe.
+    with _MEDIA_PATH_VERDICT_LOCK:
+        _retained_servers = dict(_MEDIA_PATH_VERDICT["servers"])
     for _name, _on in (("Plex/Tautulli", use_plex), ("Jellyfin", use_jellyfin)):
         if not _on or any(c.get("server") == _name for c in media_path_compatibility):
             continue
-        _slot = _MEDIA_PATH_VERDICT["servers"].get(_name)
+        _slot = _retained_servers.get(_name)
         if not _slot:
             continue
         media_path_compatibility.append(dict(_slot["compat"]))
@@ -8598,7 +8658,12 @@ def _judge_media_paths(*, pre, use_plex, use_jellyfin, tautulli_connected,
     # where no media server answered keeps retrying on later probes
     # instead of recording "nothing wrong" it never verified.
     if _judged_any:
-        _MEDIA_PATH_VERDICT["sig"] = _dirs_sig
+        _buf = getattr(_VERDICT_CAPTURE, "buf", None)
+        if _buf is not None:
+            _buf["sig"] = _dirs_sig
+        else:
+            with _MEDIA_PATH_VERDICT_LOCK:
+                _MEDIA_PATH_VERDICT["sig"] = _dirs_sig
     return media_path_compatibility, media_path_blocker
 
 
@@ -8646,9 +8711,11 @@ def _connection_health_state(cfg: dict | None = None, *, probe: bool = False,
     media_path_compatibility: list[dict] = []
     no_server_selected = not (use_plex or use_jellyfin)
     _dirs_sig = _monitor_dirs_signature(cfg)
+    with _MEDIA_PATH_VERDICT_LOCK:
+        _verdict_sig = _MEDIA_PATH_VERDICT["sig"]
     run_media_check = bool(probe and (media_paths is True
                                       or (media_paths is None
-                                          and _dirs_sig != _MEDIA_PATH_VERDICT["sig"])))
+                                          and _dirs_sig != _verdict_sig)))
     # Every probe below reads from here. Started together and awaited once, so a
     # save waits for the slowest server rather than the sum of all of them. The
     # media-path samplers ride along only when this probe re-judges the paths.
@@ -8868,8 +8935,10 @@ def _connection_health_state(cfg: dict | None = None, *, probe: bool = False,
         # keeps blocking) without the check's samples and library walk running
         # on every save. Check for Errors or a monitored-paths save re-judges.
         # Only servers still ENABLED replay; deselecting one retires its slot.
+        with _MEDIA_PATH_VERDICT_LOCK:
+            _replay_servers = dict(_MEDIA_PATH_VERDICT["servers"])
         for _name, _on in (("Plex/Tautulli", use_plex), ("Jellyfin", use_jellyfin)):
-            _slot = _MEDIA_PATH_VERDICT["servers"].get(_name)
+            _slot = _replay_servers.get(_name)
             if not _on or not _slot:
                 continue
             media_path_compatibility.append(dict(_slot["compat"]))
@@ -9076,7 +9145,7 @@ def _connection_health_for_ui(cfg: dict | None = None) -> dict:
 _HEALTH_REPROBE_AFTER_SECONDS = SCHEDULE_INTERVAL_MINUTES * 60
 
 
-def _health_for_config_save(cfg: dict) -> dict:
+def _health_for_config_save(cfg: dict, *, update_cache: bool = True) -> dict:
     """The connection health a save acts on, probed only when it could have moved.
 
     Probing every service on every save would catch a connection that failed
@@ -9105,7 +9174,9 @@ def _health_for_config_save(cfg: dict) -> dict:
             and cached.get("probed") and cached.get("critical_ok")
             and (time.time() - checked_at) < _HEALTH_REPROBE_AFTER_SECONDS):
         return cached
-    return _refresh_connection_health_cache(cfg, probe=True)
+    if update_cache:
+        return _refresh_connection_health_cache(cfg, probe=True)
+    return _connection_health_state(cfg, probe=True)
 
 
 def _norm_service_path(value: str | None) -> str:
@@ -9785,7 +9856,9 @@ _PLAN_CONFIG_KEYS = (
     "HEADROOM_GB", "REDLINE_GB", "REDLINE_ONLY_MODE", "MAX_LIBRARY_GB",
     "GRACE_PERIOD_DAYS", "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES",
     "MAX_IMDB_RATING", "SCORE_BALANCE", "NEAR_TIE_PTS", "QUALITY_BIAS",
-    "MAX_STALENESS_MONTHS", "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED", "_SCORING_CURVES",
+    "MAX_STALENESS_MONTHS", "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED",
+    "TV_CLEANUP_ENABLED", "TV_SEASON_ELIGIBILITY", "TV_MAX_SEASON_EPISODES",
+    "TV_WATCH_WEIGHT", "TV_SERIES_WATCH_BUMP", "_SCORING_CURVES",
 )
 
 
@@ -9796,7 +9869,7 @@ def _plan_config_value(cfg: dict, key: str):
     from those curves."""
     if key == "_SCORING_CURVES":
         return SCORING_FINGERPRINT
-    if key == "MOVIE_CLEANUP_ENABLED":
+    if key in ("MOVIE_CLEANUP_ENABLED", "TV_CLEANUP_ENABLED"):
         # The engine stamps the EFFECTIVE bool (absent means OFF), so compare
         # like with like — comparing the raw file value read a hand-edited
         # config with the key deleted as stale forever, ghosting Automatic
@@ -10600,7 +10673,8 @@ def api_welcome_seen():
 @app.route("/api/config/check", methods=["POST", "GET"])
 def api_config_check():
     """Run a fast configuration health check for the Config page."""
-    cfg = load_config()
+    saved_cfg = load_config()
+    cfg = dict(saved_cfg)
     if request.method == "POST":
         posted = request.get_json(silent=True)
         if isinstance(posted, dict):
@@ -10620,20 +10694,23 @@ def api_config_check():
             # Match save semantics: scheme-normalize the posted URLs. Blank
             # URLs resolve to their defaults inside the health check itself.
             _normalize_saved_service_urls(cfg)
-    # Check for Errors is one of the media-path check's two triggers (the
-    # other is a save that changes the monitored paths): it always re-judges
-    # against the current disk, active error or not.
-    health = _connection_health_state(cfg, probe=True, media_paths=True)
-    # Cache both manual and automatic checks so highlighted override fields stay stable
-    # if the user leaves Config and returns, instead of falling back to the non-probed
-    # startup state. Keyed by the connection-related signature, so stale form values
-    # aren't reused after the saved config changes.
-    with _connection_health_cache_lock:
-        _connection_health_cache.update({
-            "signature": _connection_health_signature(cfg),
-            "health": health,
-            "checked_at": time.time(),
-        })
+    # B2 & B35: Only persist into _connection_health_cache and _MEDIA_PATH_VERDICT
+    # when checking the SAVED configuration. An unsaved form probe must never
+    # evict the saved config's cached health or poison the wrong-library verdict.
+    saved_sig = _connection_health_signature(saved_cfg)
+    posted_sig = _connection_health_signature(cfg)
+    is_saved_probe = (posted_sig == saved_sig)
+    if is_saved_probe:
+        health = _connection_health_state(cfg, probe=True, media_paths=True)
+        with _connection_health_cache_lock:
+            _connection_health_cache.update({
+                "signature": posted_sig,
+                "health": health,
+                "checked_at": time.time(),
+            })
+    else:
+        with _capture_verdict_updates():
+            health = _connection_health_state(cfg, probe=True, media_paths=True)
     return jsonify(health)
 
 
@@ -11130,6 +11207,36 @@ def api_save_score_config():
             cfg["_RUN_MODE_AUTOPAUSE_REASON"] = ("neither movies nor TV shows are allowed to be "
                                                  "cleaned up — allow a type in Filtering & Scoring, "
                                                  "then re-enable Automatic Cleanup.")
+        # B36: Enabling TV_CLEANUP_ENABLED or widening TV season rules while
+        # Automatic Cleanup is armed must pause Automatic Cleanup so unpreviewed
+        # TV seasons are never deleted before a Simulate.
+        if _is_cleanup_mode(cfg.get("RUN_MODE")):
+            _old_tv_on = _coerce_bool(_old_cfg.get("TV_CLEANUP_ENABLED"), default=False)
+            _new_tv_on = _coerce_bool(cfg.get("TV_CLEANUP_ENABLED"), default=False)
+            _elig_rank = {"oldest": 0, "except_newest": 1, "all": 2}
+            _old_elig = _elig_rank.get(str(_old_cfg.get("TV_SEASON_ELIGIBILITY") or "oldest").lower(), 0)
+            _new_elig = _elig_rank.get(str(cfg.get("TV_SEASON_ELIGIBILITY") or "oldest").lower(), 0)
+            try:
+                _old_eps = int(float(_old_cfg.get("TV_MAX_SEASON_EPISODES")
+                                     if _old_cfg.get("TV_MAX_SEASON_EPISODES") is not None
+                                     else TV_MAX_SEASON_EPISODES_DEFAULT))
+            except (TypeError, ValueError):
+                _old_eps = TV_MAX_SEASON_EPISODES_DEFAULT
+            try:
+                _new_eps = int(float(cfg.get("TV_MAX_SEASON_EPISODES")
+                                     if cfg.get("TV_MAX_SEASON_EPISODES") is not None
+                                     else TV_MAX_SEASON_EPISODES_DEFAULT))
+            except (TypeError, ValueError):
+                _new_eps = TV_MAX_SEASON_EPISODES_DEFAULT
+            _eps_widened = (_old_eps > 0 and (_new_eps == 0 or _new_eps > _old_eps))
+            _tv_widened = ((not _old_tv_on and _new_tv_on)
+                           or (_new_tv_on and (_new_elig > _old_elig or _eps_widened)))
+            if _tv_widened:
+                cfg["RUN_MODE"] = "paused"
+                cfg["_RUN_MODE_AUTOPAUSE_REASON"] = (
+                    "TV cleanup scope widened — run Simulate to review the updated "
+                    "deletion plan, then re-enable Automatic Cleanup."
+                )
         if not save_config(cfg):
             return _invalid_config_response() or (jsonify({
                 "ok": False, "error": "Save was refused — config.json changed on disk. Reload the page.",
@@ -11187,6 +11294,7 @@ def api_reset_config():
         CONFIG_PATH,
         out_dir / "progress.json",
         out_dir / "progress.json.tmp",
+        out_dir / "last_run_report.json",
     ]
     try:
         files.extend(out_dir.glob("progress.json.*.tmp"))  # pid-unique writer tmps
@@ -11196,6 +11304,7 @@ def api_reset_config():
     # Close the check→unlink window under _run_lock (see api_clear_cache): a run /
     # summary / reconcile starting between the checks above and the wipe would write
     # into the just-unlinked store. Hold the lock across a final re-check + the wipe.
+    global _reconcile_held, _reconcile_queued, _summary_queued, _store_reset_epoch
     errors = []
     with _run_lock:
         if _run_active or _summary_active:
@@ -11203,6 +11312,11 @@ def api_reset_config():
                 "ok": False,
                 "error": "A run started — try the reset again in a moment.",
             }), 409
+        _store_reset_epoch += 1
+        _reconcile_held = None
+        _reconcile_queued = None
+        _summary_queued = False
+        _TV_PASS_PLAN.clear()
         for p in files:
             try:
                 p.unlink(missing_ok=True)
@@ -11213,18 +11327,18 @@ def api_reset_config():
         except OSError as e:
             errors.append(str(e))
         _drop_store_caches()
+        # Archive lastrun.log under _run_lock (B73) so a freshly started run cannot
+        # race the archive move.
+        _archive_lastrun_log(out_dir)
 
-    # lastrun.log drives the Last Run timestamp, the detailed-log window, and the
-    # run-stat jump targets; after a reset those must read as "no runs yet". It is
-    # archived into logs/ (never deleted). out_dir was captured above, BEFORE config.json
-    # was deleted; the helper takes it explicitly so it can't re-resolve to the default.
-    _archive_lastrun_log(out_dir)
-
-    # Return to the first-time (paused) default and drop stale in-memory caches.
+    # Return to the first-time (paused) default and drop stale in-memory caches (B35/B73).
     try:
         scheduler.pause_job("engine")
     except Exception:
         pass
+    with _MEDIA_PATH_VERDICT_LOCK:
+        _MEDIA_PATH_VERDICT["sig"] = None
+        _MEDIA_PATH_VERDICT["servers"].clear()
     with _connection_health_cache_lock:
         _connection_health_cache.update({"signature": None, "health": None, "checked_at": None})
     # Re-probe the post-reset defaults now: the red Configuration tab reads cached
@@ -11628,35 +11742,24 @@ def api_save_config():
         _normalize_saved_service_urls(cfg)
         cfg["_SERVICE_URL_DEFAULTS"] = {k: v for k, v in _connection_url_defaults(cfg).items() if v}
 
-        # Connection health for this save; probed only when the answer could have
-        # moved (see _health_for_config_save). A run and the scheduler tick both
-        # re-probe and refuse to act on a failure, so this is not the safety net
-        # it once looked like; it just decided how long Save waited.
-        save_health = _health_for_config_save(cfg)
+        # Connection health for this save; probed without mutating global caches
+        # or spawning background DB writers until validation + save_config succeed (B49).
+        with _capture_verdict_updates() as _save_verdict_buf:
+            save_health = _health_for_config_save(cfg, update_cache=False)
 
-        # A selected server whose API didn't connect on this save (bad credentials,
-        # unreachable, blank key) is deselected automatically; the user re-enables it
-        # after fixing the connection. Health is recomputed for the deselected state: an
-        # unchecked server is off, not an error, so its failure must not keep the UI red.
-        server_software_auto_disabled = []
-        if bool(cfg.get("USE_PLEX")) and not save_health.get("tautulli_connected"):
-            cfg["USE_PLEX"] = False
-            server_software_auto_disabled.append("Plex")
-        if bool(cfg.get("USE_JELLYFIN")) and not save_health.get("jellyfin_connected"):
-            cfg["USE_JELLYFIN"] = False
-            server_software_auto_disabled.append("Jellyfin")
-        if server_software_auto_disabled:
-            save_health = _refresh_connection_health_cache(cfg, probe=True)
-        # The TV inventory refreshes on save, while the probe that just ran is
-        # fresh: connect a media server, save, and the Filtering page's TV
-        # view fills. In its OWN thread: the inventory is every episode from
-        # every server plus the per-user watch sweeps — minutes of HTTP on a
-        # big library — and the save response must return immediately, not
-        # time the browser's fetch out.
-        if _tv_inventory_configured(cfg):
-            _tv_save_cfg = dict(cfg)
-            threading.Thread(target=lambda: _refresh_tv_inventory(_tv_save_cfg),
-                             daemon=True, name="tv-inventory-refresh").start()
+            # A selected server whose API didn't connect on this save (bad credentials,
+            # unreachable, blank key) is deselected automatically; the user re-enables it
+            # after fixing the connection. Health is recomputed for the deselected state: an
+            # unchecked server is off, not an error, so its failure must not keep the UI red.
+            server_software_auto_disabled = []
+            if bool(cfg.get("USE_PLEX")) and not save_health.get("tautulli_connected"):
+                cfg["USE_PLEX"] = False
+                server_software_auto_disabled.append("Plex")
+            if bool(cfg.get("USE_JELLYFIN")) and not save_health.get("jellyfin_connected"):
+                cfg["USE_JELLYFIN"] = False
+                server_software_auto_disabled.append("Jellyfin")
+            if server_software_auto_disabled:
+                save_health = _connection_health_state(cfg, probe=True)
         # A save is never rejected over connection state; it lands, dependent fields
         # re-lock from the fresh probe, and Automatic Cleanup is just never left armed on shaky ground:
         #   - API/connection edits while Automatic Cleanup was on force a pause (the changed values
@@ -11864,6 +11967,9 @@ def api_save_config():
             return _invalid_config_response() or (jsonify({
                 "ok": False, "error": "Save was refused — config.json changed on disk. Reload the page.",
             }), 409)
+        # B49: Only commit global caches/verdicts and spawn TV inventory refresh
+        # AFTER validation and save_config(cfg) have both succeeded.
+        _commit_captured_verdict(_save_verdict_buf)
         if save_health is not None:
             with _connection_health_cache_lock:
                 _connection_health_cache.update({
@@ -11871,6 +11977,10 @@ def api_save_config():
                     "health": save_health,
                     "checked_at": time.time(),
                 })
+        if _tv_inventory_configured(cfg):
+            _tv_save_cfg = dict(cfg)
+            threading.Thread(target=lambda: _refresh_tv_inventory(_tv_save_cfg),
+                             daemon=True, name="tv-inventory-refresh").start()
         if should_abort_active_run and _run_cleanup:
             stop_script()
         # Any transition into or out of Automatic Cleanup resets the background clock to a FULL
@@ -12107,6 +12217,7 @@ def api_clear_cache():
     # run_reconcile all take it to set their active flag, so holding it across a
     # final re-check + the wipe stops one from starting mid-reset and writing into
     # the just-unlinked store (its engine subprocess would then hit a table-less DB).
+    global _store_reset_epoch
     with _run_lock:
         if _run_active or _summary_active:
             return jsonify({
@@ -12114,6 +12225,7 @@ def api_clear_cache():
                 "message": "A run started — try clearing the cache again in a moment.",
                 "status": _cache_clear_state(),
             }), 409
+        _store_reset_epoch += 1
         try:
             db.reset_store(p)
         except OSError as e:
@@ -12233,34 +12345,48 @@ def api_run():
     # under the cap), a Simulate or Cleanup would delete nothing, so report it instead
     # of spinning one up. debug_info (status refresh) is exempt.
     if effective_mode in ("debug_sim", "headroom"):
-        refresh_ok, refresh_msg, fresh_stats = run_summary_sync()
+        refresh_ok, refresh_msg, fresh_stats = run_summary_sync(defer_reconcile=True)
+        # B37: Re-read config after multi-minute run_summary_sync() so a DEBUG_MODE
+        # or config change saved mid-summary cannot be bypassed by stale cfg.
+        cfg = load_config()
+        _debug_now = bool(cfg.get("DEBUG_MODE"))
+        if effective_mode == "headroom" and _debug_now:
+            _maybe_launch_queued_reconcile()
+            return jsonify({"ok": False, "message": "Debug mode was turned on — use Debug Cleanup (no deletions)."}), 400
+        if not _has_monitored_dirs(cfg):
+            _maybe_launch_queued_reconcile()
+            return jsonify({"ok": False, "message": NO_MONITORED_DIRS_MESSAGE}), 400
         if refresh_ok:
             fresh_disk = cached_disk_stats(fresh_stats)
             if fresh_disk:
                 disk = fresh_disk
-                thresholds = _space_threshold_state(cfg, disk)
-                if effective_mode == "debug_sim" and not thresholds.get("ok_for_simulate"):
-                    return jsonify({
-                        "ok": False,
-                        "message": thresholds.get("simulate_tooltip") or "Fix Space Thresholds first.",
-                    }), 400
-                if _is_cleanup_mode(effective_mode) and not thresholds.get("ok_for_cleanup"):
-                    return jsonify({
-                        "ok": False,
-                        "message": thresholds.get("cleanup_tooltip") or "Fix Space Thresholds first.",
-                    }), 400
+            thresholds = _space_threshold_state(cfg, disk)
+            if effective_mode == "debug_sim" and not thresholds.get("ok_for_simulate"):
+                _maybe_launch_queued_reconcile()
+                return jsonify({
+                    "ok": False,
+                    "message": thresholds.get("simulate_tooltip") or "Fix Space Thresholds first.",
+                }), 400
+            if _is_cleanup_mode(effective_mode) and not thresholds.get("ok_for_cleanup"):
+                _maybe_launch_queued_reconcile()
+                return jsonify({
+                    "ok": False,
+                    "message": thresholds.get("cleanup_tooltip") or "Fix Space Thresholds first.",
+                }), 400
             # A Simulate is exempt from the satisfied skip in EVERY mode: its job
             # includes building/refreshing the standing marked & eligible queue,
             # which exists regardless of breach state. Only cleanups skip —
             # and "already satisfied" outranks "run Simulate first", matching
             # the dashboard's ghost reason for the same state.
             if effective_mode != "debug_sim" and not _deletion_limits_exceeded(cfg, disk, fresh_stats.get("library_gb")):
+                _maybe_launch_queued_reconcile()
                 return jsonify({
                     "ok": True,
                     "started": False,
                     "message": "Space limits are already satisfied.",
                 })
             if _is_cleanup_mode(effective_mode) and thresholds.get("simulate_required"):
+                _maybe_launch_queued_reconcile()
                 return jsonify({"ok": False, "message": thresholds.get("simulate_required_message")
                                                         or "Run Simulate first."}), 400
             # A manual Cleanup needs no daily-window pre-check: it prunes every breached
@@ -12884,8 +13010,23 @@ def _scheduled_tick_body():
         # decided not to launch one.
         refresh_ok, refresh_msg, fresh_stats = run_summary_sync(defer_reconcile=True)
         try:
-            _tick_cleanup_branch(cfg, refresh_ok, refresh_msg, fresh_stats)
+            # B37: Re-read config after run_summary_sync so a mode pause or
+            # DEBUG_MODE flip saved mid-summary stops the scheduled cleanup.
+            cfg_now = load_config()
+            if (not _is_cleanup_mode(cfg_now.get("RUN_MODE"))
+                    or bool(cfg_now.get("DEBUG_MODE"))
+                    or _CONFIG_FILE_ISSUES
+                    or not _has_monitored_dirs(cfg_now)):
+                return
+            _tick_cleanup_branch(cfg_now, refresh_ok, refresh_msg, fresh_stats)
         finally:
+            global _summary_queued
+            with _run_lock:
+                _drain_summary = _summary_queued and not _run_active and not _summary_active
+                if _drain_summary:
+                    _summary_queued = False
+            if _drain_summary:
+                run_summary()
             _maybe_launch_queued_reconcile()
         return
 
