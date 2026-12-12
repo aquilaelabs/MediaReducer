@@ -532,10 +532,19 @@ def delete_movies(conn, paths) -> None:
     MediaReducer): no deleting path rewrites the snapshot after it deletes, so
     without this a deleted title would linger as a phantom row until the next
     full scan, and a settings save's rebuild would mark it again."""
-    rows = [(str(p),) for p in (paths or ()) if p]
-    if not rows:
+    expanded: set[str] = set()
+    for p in (paths or ()):
+        if not p:
+            continue
+        s = str(p)
+        expanded.add(s)
+        try:
+            expanded.add(str(Path(s).resolve(strict=False)))
+        except Exception:
+            pass
+    if not expanded:
         return
-    conn.executemany("DELETE FROM movies WHERE path=?", rows)
+    conn.executemany("DELETE FROM movies WHERE path=?", [(p,) for p in expanded])
 
 
 def update_movie_watch(conn, updates: dict) -> None:

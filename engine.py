@@ -1093,9 +1093,12 @@ def verify_media_path_compatibility():
 def log_blank():
     """Blank line to stdout and log file for visual separation between sections."""
     print("", flush=True)
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOGFILE, "a") as f:
-        f.write("\n")
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOGFILE, "a") as f:
+            f.write("\n")
+    except OSError:
+        pass
 
 
 def _fmt_elapsed(seconds):
@@ -6515,6 +6518,16 @@ def reconcile_from_snapshot(trigger="config change", *, refetch_protection=False
             f"(scanned: {_snap_dirs or 'none'} | now: {sorted(str(d) for d in (MONITOR_DIRS or [])) or 'none'})")
         return
 
+    # B39: A snapshot built when IMDb was unused (SCORE_BALANCE=0 and no cutoff)
+    # stores rating=None on every movie. Reconciling from it once IMDb is enabled
+    # would drop 100% of movies as no_imdb_data, wipe delay clocks, stamp an empty
+    # plan current, and hand 100% of the pool deficit to TV. Refuse and ask for Simulate.
+    if imdb_dataset_needed() and not any(r.get("rating") is not None for r in rows):
+        log(f"Reconcile [{trigger}]: the stored library snapshot has no IMDb ratings "
+            "(it was built with IMDb unused), so IMDb scoring/filtering cannot be applied "
+            "without a fresh scan — run Simulate.")
+        return
+
     if refetch_protection:
         _refresh_snapshot_protection(rows)   # raises if a needed server is unreachable
 
@@ -7007,19 +7020,21 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
                     unlink_errors += 1
                     continue
                 _RUN_DELETED_FILES = True
-                # Its snapshot row is a phantom now, as a vanished file's is. A
-                # settings save rebuilds the plan from the snapshot without a
-                # rescan, and left there the row was re-scored and marked again:
-                # in the test lab the films a Cleanup had just deleted were the
-                # next save's plan.
+                # Immediately drop the unlinked file from store & record it for
+                # snapshot pruning so a deferred SIGTERM or Radarr abort after
+                # unlink never leaves a deleted file marked in SQLite (B40).
+                store.pop(key, None)
                 gone_snapshot.add(key)
+                deleted_count += 1
+                bytes_freed += size
+                fast_deleted_items.append({"title": title, "size": size})
                 # The section banner lands only once a deletion actually does:
                 # a fast path that deletes nothing falls back to the full scan,
                 # and an early DELETIONS banner would make the dashboard's
                 # section deep-link swallow that whole scan.
-                if deleted_count == 0:
+                if deleted_count == 1:
                     log_stage("DELETIONS", phase="deleting")
-                log(f"Deleted (queue #{deleted_count + 1}): {title} | "
+                log(f"Deleted (queue #{deleted_count}): {title} | "
                     f"score={entry.get('score')} | size={bytes_to_gb(size):.2f} GB | path={p}")
                 log_deleted(title, p, size, score=entry.get("score"))
             finally:
@@ -7034,10 +7049,6 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
                 cleanup_radarr({"path": p, "title": title,
                                 "tmdb_id": entry.get("tmdb_id"),
                                 "section_id": entry.get("section_id")})
-            store.pop(key, None)
-            deleted_count += 1
-            bytes_freed += size
-            fast_deleted_items.append({"title": title, "size": size})
     except SystemExit:
         save_pending(store, snapshot_delete_paths=gone_snapshot)
         log("Stopped mid-emergency — the trimmed marked queue was saved.")
@@ -7833,8 +7844,7 @@ def _report_debug_info(*, used_gb, max_gb, free_gb, library_gb,
                      if MAX_LIBRARY_GB is not None else 0.0)
     _fresh_headroom_gb = shared.pool_deficit_gb(used_gb, max_gb, None, None)
     if library_measure_fresh or _stale_cap_gb <= _fresh_headroom_gb:
-        _revalidate_pending_marks(_daily_deficit_bytes(used_gb, max_gb, library_gb),
-                                  persist_watch_updates=False)
+        _revalidate_pending_marks(_daily_deficit_bytes(used_gb, max_gb, library_gb))
     else:
         log("Marks left as-is this tick: the Library Size Cap dominates the deficit "
             "and this Summary reused a stored library measure — marks re-verify on "
@@ -8168,7 +8178,12 @@ def _run_gate(*, _manual_cleanup, _is_sim, daily_breach, redline_hit, immediate_
         # cap deficit (file-size optimized, on fresh watch data), persisting the
         # refreshed scores/plays. The delete below then consumes the covering prefix
         # from this freshly-maintained queue.
-        _revalidate_pending_marks(_daily_deficit_bytes(used_gb, max_gb, library_gb),
+        # B61: Pass the un-subtracted pool deficit on Manual Cleanup so TV share
+        # cannot zero out the movie deficit and strip movie delay clocks before
+        # _redline_fast_path runs.
+        _manual_raw_deficit = int(shared.pool_deficit_gb(
+            used_gb, max_gb, library_gb, MAX_LIBRARY_GB) * 1_000_000_000)
+        _revalidate_pending_marks(max(to_free_bytes, _manual_raw_deficit),
                                   persist_watch_updates=False)
         # Incremental: delete from the standing cached queue (the SAME method as
         # the redline emergency and Debug Cleanup); no full library rescan. The
@@ -8437,12 +8452,28 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
                     entry["title"] = candidate["title"]
                     entry["score"] = round(candidate["retention_score"], 3)
                     entry["size_bytes"] = size_before
+                    entry["tmdb_id"] = candidate.get("tmdb_id")
+                    entry["imdb_id"] = candidate.get("imdb_id")
+                    entry["section_id"] = candidate.get("section_id")
+                    entry["resolution"] = candidate.get("resolution")
+                    entry["bitrate"] = parse_int(candidate.get("bitrate"), 0)
+                    entry["video_codec"] = candidate.get("video_codec")
                     kept_marks[key] = entry
                     marked_count += 1
                     planned_bytes += size_before
                     continue
                 log(f"Mark aged {age_days} day(s) (delay {entry_delay}) — deleting: {candidate['title']}")
-            _did_delete = delete_candidate(candidate)
+            try:
+                _did_delete = delete_candidate(candidate)
+            except SystemExit:
+                # B40: SIGTERM or Radarr abort after path.unlink() must still
+                # record the deleted file so the outer except SystemExit drops
+                # it from both the queue and the snapshot.
+                if not candidate["path"].exists():
+                    _gone_keys.add(key)
+                    if mark_store.pop(key, None) is not None:
+                        mark_store_dirty = True
+                raise
             if _did_delete:
                 deleted_count += 1
                 bytes_freed += size_before
@@ -8478,11 +8509,17 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
                 entry["title"] = candidate["title"]
                 entry["score"] = round(candidate["retention_score"], 3)
                 entry["size_bytes"] = size_before
+                entry["tmdb_id"] = candidate.get("tmdb_id")
+                entry["imdb_id"] = candidate.get("imdb_id")
+                entry["section_id"] = candidate.get("section_id")
+                entry["resolution"] = candidate.get("resolution")
+                entry["bitrate"] = parse_int(candidate.get("bitrate"), 0)
+                entry["video_codec"] = candidate.get("video_codec")
                 kept_marks[key] = entry
                 log(f"WARN: deletion did not remove {candidate['title']}; "
                     "keeping its existing mark (will retry next run).")
     except SystemExit:
-        if use_delay or mark_store_dirty:
+        if use_delay or mark_store_dirty or _gone_keys:
             save_pending({**mark_store, **kept_marks}, snapshot_delete_paths=_gone_keys)
             log("Stopped mid-run — marked-queue changes so far were saved.")
         raise
@@ -8502,13 +8539,14 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
                 e = {"title": c["title"], "score": round(c["retention_score"], 3),
                      "marked_at": None,
                      "size_bytes": parse_int(c.get("file_size"), 0)}
-            # Radarr identity on every entry, every rebuild. An incremental queue
-            # delete (manual Cleanup, redline emergency) reads it from the queue
-            # and nowhere else, and this rebuild replaces the WHOLE queue — drop
-            # it and later deletions unlink the file while Radarr keeps the movie
-            # monitored and re-grabs it.
+            # Radarr & protection identity + picture quality on every entry,
+            # every rebuild (B60: preserves QUALITY_BIAS after full-scan runs).
             e["tmdb_id"] = c.get("tmdb_id")
+            e["imdb_id"] = c.get("imdb_id")
             e["section_id"] = c.get("section_id")
+            e["resolution"] = c.get("resolution")
+            e["bitrate"] = parse_int(c.get("bitrate"), 0)
+            e["video_codec"] = c.get("video_codec")
             q[k] = e
         return q
 
@@ -8533,11 +8571,9 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
         # target: everything planned was deleted outright, so nothing stays
         # marked — the surviving candidates remain as the eligible queue.
         save_pending(_full_queue(), stamp_thresholds=True, snapshot_delete_paths=_gone_keys)
-    elif mark_store_dirty:
+    elif mark_store_dirty or _gone_keys:
         # Redline runs never reshape the daily plan; they only drop entries
-        # whose files they deleted. Redline-only mode lands here for EVERY live
-        # run, including manual: the queue is the standing preview, so runs only
-        # ever trim it (the app tops it back up afterwards).
+        # whose files they deleted and prune their phantom snapshot rows (B58).
         save_pending(mark_store, snapshot_delete_paths=_gone_keys)
 
     # Say it out loud when this run took materially more than it needed, so a
@@ -8911,8 +8947,11 @@ def main():
     library_gb, total_gb, library_measure_fresh = _read_library_size(
         usage_info=usage_info, used_gb=used_gb, free_gb=free_gb, _is_info=_is_info)
 
-    over_limit = used_gb >= max_gb
-    redline_hit = REDLINE_GB is not None and free_gb <= REDLINE_GB
+    # B59: Headroom is disabled when HEADROOM_GB <= 0, and exact equality has
+    # zero deficit; require a strictly positive breach so disabled/zero-deficit
+    # runs never burn the daily window or wipe delay clocks.
+    over_limit = (HEADROOM_GB or 0) > 0 and used_gb > max_gb
+    redline_hit = REDLINE_GB is not None and REDLINE_GB > 0 and free_gb < REDLINE_GB
     library_cap_hit = (_cap_active and MAX_LIBRARY_GB is not None
                        and library_gb is not None and library_gb > MAX_LIBRARY_GB)
     # Only Redline is an emergency trigger. The Library Size Cap shares the
@@ -8933,7 +8972,9 @@ def main():
 
     # ── Decide whether to run ────────────────────────────────────────────────
 
-    if _cap_floor_refusal(library_cap_hit=library_cap_hit, library_gb=library_gb,
+    # B38: Redline is an emergency floor that ignores MAX_LIBRARY_GB; never let
+    # the Library Size Cap safety floor block a Redline emergency cleanup.
+    if not redline_hit and _cap_floor_refusal(library_cap_hit=library_cap_hit, library_gb=library_gb,
                           _is_sim=_is_sim, _is_debug_cleanup=_is_debug_cleanup):
         return
 
@@ -8985,7 +9026,7 @@ def main():
     _tv_share_fresh, _tv_takes = _split_pool_with_seasons(candidates, _raw_daily_bytes)
     if _tv_takes is not None:
         _stamp_tv_takes(_tv_takes, _tv_share_fresh)
-        if not _manual_cleanup and not immediate_trigger:
+        if not _manual_cleanup and (_is_sim or not immediate_trigger):
             _redline_now_gb = (max(0.0, (REDLINE_GB or 0) - free_gb)
                                if redline_hit else 0.0)
             to_free_gb, to_free_bytes = _movie_target_after_split(

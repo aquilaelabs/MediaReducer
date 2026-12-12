@@ -725,7 +725,14 @@ async function showImdbHelpModal() {
     const urlEl = document.getElementById('imdb-help-url');
     if (tsvEl) tsvEl.textContent = path;
     if (gzEl) gzEl.textContent = path + '.gz';
-    if (urlEl && url) urlEl.href = url;
+    if (urlEl && url) {
+      try {
+        const parsed = new URL(url, window.location.href);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          urlEl.href = parsed.href;
+        }
+      } catch (_) { /* ignore malformed URL */ }
+    }
   } catch (_) { /* keep the sensible defaults already in the markup */ }
   const modalEl = document.getElementById('imdb-help-modal');
   if (modalEl && window.bootstrap) bootstrap.Modal.getOrCreateInstance(modalEl).show();

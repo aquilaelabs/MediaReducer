@@ -12743,13 +12743,13 @@ def _deletion_limits_exceeded(cfg: dict, disk: dict | None, library_gb) -> bool:
     headroom_gb, ok = _coerce_float(cfg.get("HEADROOM_GB"))
     if not ok or headroom_gb is None:
         return True  # malformed headroom → don't skip
-    over_limit = used_gb >= (total_gb - headroom_gb)
+    over_limit = headroom_gb > 0 and used_gb > (total_gb - headroom_gb)
 
     redline_hit = False
     if cfg.get("REDLINE_GB") is not None:
         redline_gb, ok = _coerce_float(cfg.get("REDLINE_GB"))
-        if ok and redline_gb is not None:
-            redline_hit = free_gb <= redline_gb
+        if ok and redline_gb is not None and redline_gb > 0:
+            redline_hit = free_gb < redline_gb
 
     library_cap_hit = False
     cap_value = cfg.get("MAX_LIBRARY_GB")
