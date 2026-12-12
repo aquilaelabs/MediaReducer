@@ -43,6 +43,7 @@ import json
 import math
 import os
 import sys
+import unicodedata
 import re
 import shutil
 import signal
@@ -3119,16 +3120,19 @@ def _reconcile_after_save(old_cfg: dict, new_cfg: dict, *, source: str) -> str:
     no collections/favorites to honor), with Cleanup/arming blocked meanwhile."""
     global _reconcile_held
     pure = any(_plan_value_changed(old_cfg.get(k), new_cfg.get(k)) for k in _RECONCILE_PURE_KEYS)
-    refetch = any(_plan_value_changed(old_cfg.get(k), new_cfg.get(k)) for k in _RECONCILE_REFETCH_KEYS)
-    if not (pure or refetch) or not _has_monitored_dirs(new_cfg):
+    new_refetch = any(_plan_value_changed(old_cfg.get(k), new_cfg.get(k)) for k in _RECONCILE_REFETCH_KEYS)
+    if not (pure or new_refetch) or not _has_monitored_dirs(new_cfg):
         return "none"
+    # Preserve any previously-held protection refetch across subsequent pure-key
+    # saves so a pure reconcile never stamps new protection settings onto stale data.
+    prev_refetch = bool(_reconcile_held and _reconcile_held[0])
+    refetch = new_refetch or prev_refetch
     if refetch and not _refresh_connection_health_cache(new_cfg, probe=True).get("critical_ok", False):
         # Hold it: the Connections check (just refreshed) flags the down server, and
         # _retry_held_reconcile fires this once the connection recovers or the server
         # is disabled. Coalesce with any earlier held request (either wanting a
         # refetch keeps it).
-        prev = _reconcile_held
-        _reconcile_held = ((prev[0] if prev else False) or refetch, source)
+        _reconcile_held = (True, source)
         return "held_connection"
     _reconcile_held = None            # a change that reconciled supersedes a held one
     run_reconcile(refetch=refetch, trigger=source)
@@ -4282,7 +4286,7 @@ def _merge_tv_sources(jf_rows: list | None, px_rows: list | None) -> list:
         k = _key(r)
         i = _imdb(r)
         base = by_imdb.get(i) if i else None
-        if base is None:
+        if base is None and k[0]:
             base = by_title.get(k)
             if base is not None and i and _imdb(base) and _imdb(base) != i:
                 base = None   # same title and year, different shows
@@ -4391,9 +4395,11 @@ def _annotate_tv_imdb(rows: list) -> None:
 def _norm_series_title(title) -> str:
     """A join key for one series named by three systems. Sonarr, Tautulli and
     Jellyfin all carry the show's display title but disagree on punctuation and
-    case, so the key is lowercased alphanumerics with runs of everything else
-    collapsed to single spaces."""
-    return re.sub(r"[^a-z0-9]+", " ", str(title or "").lower()).strip()
+    case, so the key is NFKC-normalized, casefolded Unicode word characters
+    (preserving non-Latin scripts) with punctuation/underscores collapsed to
+    single spaces."""
+    norm = unicodedata.normalize("NFKC", str(title or "")).casefold()
+    return re.sub(r"[^\w]+|_", " ", norm, flags=re.UNICODE).strip()
 
 
 def _new_series_agg() -> dict:
@@ -4425,9 +4431,19 @@ def _tautulli_series_watch(conn: dict) -> dict:
         if not rows:
             break
         for r in rows:
-            if not isinstance(r, dict) or not r.get("grandparent_title"):
+            if not isinstance(r, dict):
                 continue
-            agg = out.setdefault(_norm_series_title(r["grandparent_title"]), _new_series_agg())
+            gpk = r.get("grandparent_rating_key")
+            gpk_str = str(gpk).strip() if gpk is not None and str(gpk).strip() else ""
+            if gpk_str:
+                key_name = f"plex:{gpk_str}"
+            elif r.get("grandparent_title"):
+                key_name = _norm_series_title(r["grandparent_title"])
+                if not key_name:
+                    continue
+            else:
+                continue
+            agg = out.setdefault(key_name, _new_series_agg())
             agg["plays"] += 1
             user = r.get("user_id") if r.get("user_id") is not None else r.get("user")
             if user is not None and str(user).strip():
@@ -4477,26 +4493,54 @@ def _jellyfin_series_watch(url: str, key: str, strict: bool = False) -> dict:
         try:
             favs = _jellyfin_get(url, key, f"/Users/{uid}/Items", {
                 "IncludeItemTypes": "Series", "Recursive": "true",
-                "Filters": "IsFavorite",
+                "Filters": "IsFavorite", "Fields": "ProviderIds",
             }, timeout=20)
             if not isinstance(favs, dict):
                 raise RuntimeError("empty favorites answer")
             for it in favs.get("Items") or []:
-                if isinstance(it, dict) and it.get("Name"):
-                    favorites.add(_norm_series_title(it["Name"]))
+                if not isinstance(it, dict):
+                    continue
+                has_id = False
+                if it.get("Id"):
+                    favorites.add(f"jellyfin:{str(it['Id']).strip()}")
+                    has_id = True
+                prov = it.get("ProviderIds") or {}
+                imdb = next((str(v).strip().lower() for k, v in prov.items()
+                             if str(k).lower() == "imdb" and v), "")
+                if imdb.startswith("tt"):
+                    favorites.add(f"imdb:{imdb}")
+                    has_id = True
+                norm = _norm_series_title(it.get("Name")) if it.get("Name") else ""
+                if norm and it.get("ProductionYear"):
+                    try:
+                        favorites.add(f"ty:{norm}:{int(it['ProductionYear'])}")
+                        has_id = True
+                    except (TypeError, ValueError):
+                        pass
+                if norm and not has_id:
+                    favorites.add(f"t:{norm}")
         except Exception:
             if strict:
                 raise RuntimeError("a Jellyfin favorites query did not answer")
         data = _jellyfin_get(url, key, f"/Users/{uid}/Items", {
             "IncludeItemTypes": "Episode", "Recursive": "true",
-            "Filters": "IsPlayed", "Fields": "SeriesName,ParentIndexNumber",
+            "Filters": "IsPlayed", "Fields": "SeriesName,SeriesId,ParentIndexNumber",
         }, timeout=30)
         if not isinstance(data, dict):
             raise RuntimeError("a Jellyfin played-episodes query did not answer")
         for it in data.get("Items") or []:
-            if not isinstance(it, dict) or not it.get("SeriesName"):
+            if not isinstance(it, dict):
                 continue
-            agg = out.setdefault(_norm_series_title(it["SeriesName"]), _new_series_agg())
+            sid = str(it.get("SeriesId") or "").strip()
+            if sid:
+                key_name = f"jellyfin:{sid}"
+            elif it.get("SeriesName"):
+                key_name = _norm_series_title(it["SeriesName"])
+                if not key_name:
+                    continue
+            else:
+                continue
+            agg = out.setdefault(key_name, _new_series_agg())
             ud = it.get("UserData") or {}
             try:
                 it_plays = max(1, int(ud.get("PlayCount") or 0))
@@ -4557,13 +4601,35 @@ def _plex_protected_series_titles(conn: dict, names) -> set:
             if not isinstance(kids, dict):
                 raise RuntimeError("Plex's collection members did not answer")
             for kid in (kids.get("MediaContainer") or {}).get("Metadata") or []:
-                if isinstance(kid, dict) and kid.get("title"):
-                    out.add(_norm_series_title(kid["title"]))
+                if not isinstance(kid, dict):
+                    continue
+                has_id = False
+                rk = kid.get("ratingKey")
+                if rk is not None and str(rk).strip():
+                    out.add(f"plex:{str(rk).strip()}")
+                    has_id = True
+                for g in _as_list(kid.get("Guid")):
+                    gid = str((g or {}).get("id") or "").strip().lower() if isinstance(g, dict) else ""
+                    if gid.startswith("imdb://"):
+                        imdb = gid[7:]
+                        if imdb.startswith("tt"):
+                            out.add(f"imdb:{imdb}")
+                            has_id = True
+                norm = _norm_series_title(kid.get("title")) if kid.get("title") else ""
+                if norm and kid.get("year"):
+                    try:
+                        out.add(f"ty:{norm}:{int(kid['year'])}")
+                        has_id = True
+                    except (TypeError, ValueError):
+                        pass
+                if norm and not has_id:
+                    out.add(f"t:{norm}")
     return out
 
 
 def _jellyfin_protected_series_titles(url: str, key: str, names) -> set:
-    """Normalized titles of every SERIES inside the named Jellyfin box sets."""
+    """Protection keys (series ID, IMDb ID, title+year, or fallback bare title)
+    of every SERIES inside the named Jellyfin box sets."""
     if not names:
         return set()
     wanted = {str(n) for n in names}
@@ -4578,15 +4644,35 @@ def _jellyfin_protected_series_titles(url: str, key: str, names) -> set:
         if not isinstance(box, dict) or str(box.get("Name") or "") not in wanted \
                 or not box.get("Id"):
             continue
-        kids = _jellyfin_get(url, key, "/Items", {"ParentId": box["Id"]}, timeout=15)
+        kids = _jellyfin_get(url, key, "/Items",
+                             {"ParentId": box["Id"], "Fields": "ProviderIds"}, timeout=15)
         if not isinstance(kids, dict):
             # An empty body must raise here too — the box-set list answered,
             # but its MEMBERS are the protection; reading them as absent
             # unprotects the whole set.
             raise RuntimeError("Jellyfin's box-set members did not answer")
         for kid in kids.get("Items") or []:
-            if isinstance(kid, dict) and kid.get("Type") == "Series" and kid.get("Name"):
-                out.add(_norm_series_title(kid["Name"]))
+            if not isinstance(kid, dict) or kid.get("Type") != "Series":
+                continue
+            has_id = False
+            if kid.get("Id"):
+                out.add(f"jellyfin:{str(kid['Id']).strip()}")
+                has_id = True
+            prov = kid.get("ProviderIds") or {}
+            imdb = next((str(v).strip().lower() for k, v in prov.items()
+                         if str(k).lower() == "imdb" and v), "")
+            if imdb.startswith("tt"):
+                out.add(f"imdb:{imdb}")
+                has_id = True
+            norm = _norm_series_title(kid.get("Name")) if kid.get("Name") else ""
+            if norm and kid.get("ProductionYear"):
+                try:
+                    out.add(f"ty:{norm}:{int(kid['ProductionYear'])}")
+                    has_id = True
+                except (TypeError, ValueError):
+                    pass
+            if norm and not has_id:
+                out.add(f"t:{norm}")
     return out
 
 
@@ -4654,19 +4740,38 @@ def _annotate_tv_watch(rows: list, cfg: dict, strict: bool = False) -> None:
         return max(found, key=lambda g: (g["plays"], g["last_played"])) if found else empty
 
     for row in rows:
-        keys = list(dict.fromkeys(
+        title_keys = list(dict.fromkeys(
             k for k in [_norm_series_title(row.get("title"))]
             + [_norm_series_title(t) for t in (row.get("alt_titles") or [])] if k))
-        a, b = _richest(taut, keys), _richest(jf, keys)
+        taut_keys = ([str(row["source_id"])] if row.get("source_id") else []) + title_keys
+        jf_keys = ([str(row["jf_source_id"])] if row.get("jf_source_id") else []) + title_keys
+        a, b = _richest(taut, taut_keys), _richest(jf, jf_keys)
         row["plays"] = max(a["plays"], b["plays"])
         row["users"] = max(len(a["users"]), len(b["users"]))
         row["last_played"] = max(a["last_played"], b["last_played"])
         row["tv_episodes_watched"] = max(len(a["eps"]), len(b["eps"]))
-        # Protection by ANY name the show goes by — a favorite on one server or
-        # a collection on the other shields the one set of files.
-        if any(k in jf_favs for k in keys):
+        # Protection by server ID, IMDb ID, (title, year), or fallback bare title
+        # so same-title distinct shows (e.g. 1978 vs 2004) never cross-contaminate.
+        prot_keys = []
+        if row.get("source_id"):
+            prot_keys.append(str(row["source_id"]))
+        if row.get("jf_source_id"):
+            prot_keys.append(str(row["jf_source_id"]))
+        row_imdb = str(row.get("imdb_id") or "").strip().lower()
+        if row_imdb.startswith("tt"):
+            prot_keys.append(f"imdb:{row_imdb}")
+        row_year = row.get("year")
+        for tk in title_keys:
+            if row_year:
+                try:
+                    prot_keys.append(f"ty:{tk}:{int(row_year)}")
+                except (TypeError, ValueError):
+                    pass
+            prot_keys.append(f"t:{tk}")
+            prot_keys.append(tk)
+        if any(k in jf_favs for k in prot_keys):
             row["favorite"] = True
-        if any(k in protected for k in keys):
+        if any(k in protected for k in prot_keys):
             row["protected"] = True
 
         for season in row.get("tv_seasons") or []:

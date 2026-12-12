@@ -133,10 +133,10 @@ check("distinct Jellyfin watchers counted (both users watched Alpha)", a["_jf_us
 check("a favorite on any user flips _jf_favorite", a["_jf_favorite"] is True)
 check("last_played is the MOST RECENT across users",
       a["last_played"] == E._jellyfin_date_to_epoch("2021-07-15T12:00:00Z"))
-# Bravo: one user marked it Played with PlayCount 0 — a distinct watcher, no plays.
+# Bravo: one user marked it Played with PlayCount 0 — counts as a watcher and >=1 play (B33).
 b = rows["Bravo"]
-check("Played-with-zero-plays still counts a distinct watcher",
-      b["_jf_users"] == 1 and E.parse_int(b["play_count"], 0) == 0)
+check("Played-with-zero-plays counts a distinct watcher and at least 1 play",
+      b["_jf_users"] == 1 and E.parse_int(b["play_count"], 0) == 1)
 check("an unwatched movie has no watchers", rows["Delta"]["_jf_users"] == 0)
 check("a movie with no provider ids keeps them None",
       rows["Delta"]["tmdb_id"] is None and rows["Delta"]["imdb_id"] is None)

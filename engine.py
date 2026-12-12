@@ -2459,6 +2459,7 @@ def write_plan_to_queue(planned, scheduled_count=0) -> tuple[dict, int, int, lis
         # fast path) can forget the movie in Radarr exactly like the full scan —
         # the queue carries what cleanup_radarr needs (TMDB id + Plex section).
         entry["tmdb_id"] = cand.get("tmdb_id")
+        entry["imdb_id"] = cand.get("imdb_id")
         entry["section_id"] = cand.get("section_id")
         # Picture quality, so a delete from the queue makes the same Quality
         # bias pick inside the near-tie group as the plan that marked it.
@@ -3017,20 +3018,22 @@ def fetch_protected_paths():
                 item_imdbs, item_tmdbs = _item_provider_ids(item)
                 imdb_ids |= item_imdbs
                 tmdb_ids |= item_tmdbs
-                if not item_paths and rk:
-                    # Some Plex versions omit Media/Part in the collection listing;
-                    # fetch the item directly to get its file path.
+                if (not item_paths or (not item_imdbs and not item_tmdbs)) and rk:
+                    # Some Plex versions omit Media/Part or Guid in the collection listing;
+                    # fetch the item directly to get its file path and provider IDs.
                     s3, d3 = plex_request(f"/library/metadata/{rk}")
                     if s3 != 200 or not d3:
-                        _abort_api_failure("Plex stopped answering while checking protected collections. Nothing "
-                                           "was deleted. Check that Plex is running, then run again.",
-                                           detail=f"ratingKey={rk} status={s3}")
-                    md = _as_list((d3.get("MediaContainer") or {}).get("Metadata"))
-                    for m in md:
-                        item_paths |= _plex_item_paths(m)
-                        item_imdbs, item_tmdbs = _item_provider_ids(m)
-                        imdb_ids |= item_imdbs
-                        tmdb_ids |= item_tmdbs
+                        if not item_paths:
+                            _abort_api_failure("Plex stopped answering while checking protected collections. Nothing "
+                                               "was deleted. Check that Plex is running, then run again.",
+                                               detail=f"ratingKey={rk} status={s3}")
+                    else:
+                        md = _as_list((d3.get("MediaContainer") or {}).get("Metadata"))
+                        for m in md:
+                            item_paths |= _plex_item_paths(m)
+                            item_imdbs, item_tmdbs = _item_provider_ids(m)
+                            imdb_ids |= item_imdbs
+                            tmdb_ids |= item_tmdbs
                 paths |= item_paths
 
     if matched:
@@ -3577,10 +3580,12 @@ def _jellyfin_boxset_children(box_id, user_id):
     BoxSet membership enumeration is inconsistent across Jellyfin versions: the
     admin `/Items?ParentId=` endpoint returns nothing for BoxSets on many builds,
     while the user-scoped `/Users/{uid}/Items?ParentId=` endpoint is reliable. We
-    try several forms and UNION whatever each returns — for deletion safety it is
-    better to over-protect than to silently miss a member. Some endpoints return
-    wrapper/list entries instead of the base movie ID, so resolved paths are
-    returned too and matched against the same /library path used for deletion.
+    try several forms across EVERY user account (a restricted/kids users[0] can
+    hide R-rated or library-restricted items) and UNION whatever each returns —
+    for deletion safety it is better to over-protect than to silently miss a
+    member. Some endpoints return wrapper/list entries instead of the base movie
+    ID, so resolved paths are returned too and matched against the same /library
+    path used for deletion.
     """
     ids = set()
     paths = set()
@@ -3588,12 +3593,18 @@ def _jellyfin_boxset_children(box_id, user_id):
     tmdb_ids = set()
     attempts = []
     fields = "Path,MediaSources,ProviderIds"
-    if user_id:
+    if isinstance(user_id, (list, tuple, set)):
+        user_ids = [u for u in user_id if u]
+    elif user_id:
+        user_ids = [user_id]
+    else:
+        user_ids = []
+    for uid in user_ids:
         attempts.append((f"Collections/{box_id}/Items",
-                         {"UserId": user_id, "IncludeItemTypes": "Movie", "Fields": fields}))
-        attempts.append((f"Users/{user_id}/Items",
+                         {"UserId": uid, "IncludeItemTypes": "Movie", "Fields": fields}))
+        attempts.append((f"Users/{uid}/Items",
                          {"ParentId": box_id, "Recursive": "true", "IncludeItemTypes": "Movie", "Fields": fields}))
-        attempts.append((f"Users/{user_id}/Items", {"ParentId": box_id, "Fields": fields}))
+        attempts.append((f"Users/{uid}/Items", {"ParentId": box_id, "Fields": fields}))
     attempts.append((f"Collections/{box_id}/Items",
                      {"IncludeItemTypes": "Movie", "Fields": fields}))
     attempts.append(("Items",
@@ -3603,6 +3614,8 @@ def _jellyfin_boxset_children(box_id, user_id):
     query_errors = []
     _noted_405 = set()
     for path, params in attempts:
+        if path in _noted_405:
+            continue
         try:
             children = (_jellyfin_request(path, params) or {}).get("Items", [])
         except Exception as e:
@@ -3660,42 +3673,44 @@ def _jellyfin_protected_items():
     if not wanted:
         return set(), set(), set(), set()
 
-    # A user id makes both BoxSet listing and child enumeration reliable across
-    # Jellyfin versions (admin-scope /Items is flaky for BoxSets).
+    # Enumerate across ALL users + admin /Items so a restricted or kids users[0]
+    # can never silently hide a BoxSet or its restricted movies.
     try:
         users = list(_jellyfin_user_ids())
     except Exception as e:
         _abort_api_failure("Jellyfin stopped answering while checking protected collections. "
                            "Nothing was deleted. Check that Jellyfin is running, then run again.",
                            detail=f"listing users: {e}")
-    user_id = users[0] if users else None
-    log(f"Jellyfin protection: wanted={sorted(wanted)} | users={len(users)} | using user_id={user_id or 'none'}")
+    log(f"Jellyfin protection: wanted={sorted(wanted)} | users={len(users)}")
 
-    # List collections; user-scoped first (reliable), admin form as fallback.
-    boxsets, used_path = [], None
+    boxsets_by_id: dict = {}
+    used_paths = []
     listing_errors = []
     listing_attempts = 0
-    for path in ([f"Users/{user_id}/Items"] if user_id else []) + ["Items"]:
+    for path in [f"Users/{uid}/Items" for uid in users] + ["Items"]:
         try:
             listing_attempts += 1
-            boxsets = (_jellyfin_request(path, {
+            found_boxes = (_jellyfin_request(path, {
                 "IncludeItemTypes": "BoxSet",
                 "Recursive": "true",
             }) or {}).get("Items", [])
         except Exception as e:
             log(f"WARN Jellyfin protection: BoxSet listing via {path} failed: {e}")
             listing_errors.append(f"{path}: {e}")
-            boxsets = []
-        if boxsets:
-            used_path = path
-            break
-    if not boxsets and listing_attempts > 0 and len(listing_errors) >= listing_attempts:
+            continue
+        if found_boxes:
+            used_paths.append(path)
+            for bs in found_boxes:
+                if isinstance(bs, dict) and bs.get("Id"):
+                    boxsets_by_id.setdefault(str(bs["Id"]), bs)
+    if not boxsets_by_id and listing_attempts > 0 and len(listing_errors) >= listing_attempts:
         _abort_api_failure(
             "Jellyfin stopped answering while checking protected collections. Nothing was "
             "deleted. Check that Jellyfin is running, then run again.",
             detail=f"listing collections: {'; '.join(listing_errors[:3])}",
         )
-    log(f"Jellyfin protection: found {len(boxsets)} collection(s) via {used_path or 'n/a'}: "
+    boxsets = list(boxsets_by_id.values())
+    log(f"Jellyfin protection: found {len(boxsets)} collection(s) via {', '.join(used_paths) or 'n/a'}: "
         f"{sorted(str(b.get('Name')) for b in boxsets)[:20]}")
 
     protected_ids = set()
@@ -3706,7 +3721,7 @@ def _jellyfin_protected_items():
     for bs in boxsets:
         if str(bs.get("Name", "")).strip().lower() in wanted and bs.get("Id"):
             log(f"Jellyfin protection: matched collection '{bs.get('Name')}' (id={bs.get('Id')}) — enumerating members:")
-            child_ids, child_paths, child_imdbs, child_tmdbs = _jellyfin_boxset_children(bs["Id"], user_id)
+            child_ids, child_paths, child_imdbs, child_tmdbs = _jellyfin_boxset_children(bs["Id"], users)
             matched.add(bs.get("Name"))
             protected_ids |= child_ids
             protected_paths |= child_paths
@@ -3863,8 +3878,10 @@ def get_all_movies_from_jellyfin():
                 continue
             ud = item.get("UserData") or {}
             user_plays = parse_int(ud.get("PlayCount"), 0)
+            if ud.get("Played") and user_plays <= 0:
+                user_plays = 1
             row["play_count"] = parse_int(row["play_count"], 0) + user_plays
-            if user_plays > 0 or ud.get("Played"):
+            if user_plays > 0:
                 row["_jf_users"] = parse_int(row.get("_jf_users"), 0) + 1
             if ud.get("IsFavorite"):
                 row["_jf_favorite"] = True
@@ -3966,19 +3983,20 @@ def _match_keys(raw_path, size=0):
 
 
 def _make_protection_check(plex_paths, plex_keys, plex_tmdb,
-                           jf_ids, jf_paths, jf_tmdb, favorite_paths):
+                           jf_ids, jf_paths, jf_tmdb, favorite_paths,
+                           plex_imdb=None, jf_imdb=None):
     """Build a robust protected(key, entry, snap) -> bool test for the no-rescan
     delete/upkeep paths.
 
     The full scan matches protection on a SET of keys (the as-built /library path,
     its symlink-resolved form, and a lowercased relative key — see _match_keys)
-    PLUS the Plex rating_key, Jellyfin item id, and TMDB id. A single exact-path
+    PLUS the Plex rating_key, Jellyfin item id, IMDb id, and TMDB id. A single exact-path
     match would miss the SAME physical file reached through a different mount,
     symlink, or case — the normal dual-server / Unraid-user-share case — and could
     delete a protected or favorited movie whose queue-key path form differs from
     the freshly-fetched protection path. Mirror
     the full scan here: any shared _match_keys key, or a matching rating_key /
-    Jellyfin id / TMDB id carried on the queue entry + snapshot row, is protected.
+    Jellyfin id / IMDb id / TMDB id carried on the queue entry + snapshot row, is protected.
     Over-matching only ever spares a movie, so it errs toward NOT deleting."""
     match_keys = set()
     for p in set(plex_paths or ()) | set(jf_paths or ()) | set(favorite_paths or ()):
@@ -3986,6 +4004,7 @@ def _make_protection_check(plex_paths, plex_keys, plex_tmdb,
     rating_keys = {str(k).strip() for k in (plex_keys or ()) if str(k).strip()}
     jf_item_ids = {str(k).strip() for k in (jf_ids or ()) if str(k).strip()}
     tmdb_ids = {str(t).strip() for t in (set(plex_tmdb or ()) | set(jf_tmdb or ())) if str(t).strip()}
+    imdb_ids = {_norm_id(i) for i in (set(plex_imdb or ()) | set(jf_imdb or ())) if _norm_id(i)}
 
     def protected(key, entry=None, snap=None) -> bool:
         if _match_keys(key) & match_keys:
@@ -4000,6 +4019,9 @@ def _make_protection_check(plex_paths, plex_keys, plex_tmdb,
             return True
         tmdb = str(entry.get("tmdb_id") or snap.get("tmdb_id") or "").strip()
         if tmdb and tmdb in tmdb_ids:
+            return True
+        imdb = _norm_id(entry.get("imdb_id") or snap.get("imdb_id"))
+        if imdb and imdb in imdb_ids:
             return True
         return False
     return protected
@@ -4279,7 +4301,10 @@ def _fresh_watch_data(source_ids) -> dict:
                     continue
                 seen.add(jid)
                 ud = item.get("UserData") or {}
-                a["play_count"] += parse_int(ud.get("PlayCount"), 0)   # summed across users, like the full scan
+                user_plays = parse_int(ud.get("PlayCount"), 0)
+                if ud.get("Played") and user_plays <= 0:
+                    user_plays = 1
+                a["play_count"] += user_plays   # summed across users, like the full scan
                 if ud.get("IsFavorite"):
                     a["favorite"] = True
                 lp = _jellyfin_date_to_epoch(ud.get("LastPlayedDate"))
@@ -4329,12 +4354,17 @@ def _fresh_retention_score(snap, fresh_by_id, now):
     Returns (score, verified, eff_plays, eff_last, favorite) — the belt watch
     values ride along so the caller can persist them back to the cache; verified
     is False when no id could be read (caller keeps the movie's last-scan verdict)."""
+    known_plays = parse_int(snap.get("plays"), 0)
+    known_last = parse_int(snap.get("last_played"), 0)
     eff_plays, eff_last, favorite, verified = _belt_watch(snap, fresh_by_id)
+    eff_users = parse_int(snap.get("users"), 0)
+    if eff_plays > known_plays or eff_last > known_last:
+        eff_users = max(eff_users, 1)
     rec = {
         "total_play_count":        eff_plays,
         "last_played_at":          eff_last,
         "added_at":                snap.get("added_at"),
-        "distinct_users_watched":  snap.get("users"),
+        "distinct_users_watched":  eff_users,
         "imdb_rating":             snap.get("rating"),
         "imdb_num_votes":          snap.get("votes"),
     }
@@ -4627,7 +4657,7 @@ def _snapshot_entry(title, year, rating, votes, plays, users,
                     last_played, added_at, size_bytes,
                     protected=False, favorite=False, excluded=False,
                     source_id=None, jf_source_id=None,
-                    tmdb_id=None, section_id=None, path=None,
+                    tmdb_id=None, imdb_id=None, section_id=None, path=None,
                     resolution=None, bitrate=0, video_codec=None,
                     hardlinked=False) -> dict:
     return {
@@ -4674,6 +4704,7 @@ def _snapshot_entry(title, year, rating, votes, plays, users,
         # forget the movie in Radarr without a rescan (untyped in the DB → the
         # exact int-or-str the API returned round-trips).
         "tmdb_id": tmdb_id,
+        "imdb_id": _norm_id(imdb_id) or None,
         "section_id": section_id,
         # Picture quality, for the Quality bias pick inside the near-tie group:
         # a plan rebuilt from the snapshot has to rank files the way the scan
@@ -5360,8 +5391,12 @@ def build_candidates():
     if USE_PLEX:
         with timed_step("Protected collections checked"):
             plex_protected_paths, plex_protected_keys, plex_protected_imdb_ids, plex_protected_tmdb_ids = fetch_protected_paths()
+            plex_protected_match_keys = set()
+            for _pp in plex_protected_paths:
+                plex_protected_match_keys.update(_match_keys(_pp))
     else:
         plex_protected_paths, plex_protected_keys, plex_protected_imdb_ids, plex_protected_tmdb_ids = None, None, None, None
+        plex_protected_match_keys = None
     # ─────────────────────────────────────────────────────────────────────────
 
     try:
@@ -5496,7 +5531,7 @@ def build_candidates():
             # movie with tmdb_id=None would store protected='' rather than
             # False. Falsy either way, but the cache holds real booleans.
             plex_protected = bool(
-                (resolved_path in plex_protected_paths) or (
+                (_match_keys(resolved_path) & plex_protected_match_keys) or (
                     is_plex_row and str(rating_key) in plex_protected_keys
                 ) or (
                     _norm_id(imdb_id) and _norm_id(imdb_id) in plex_protected_imdb_ids
@@ -5563,7 +5598,7 @@ def build_candidates():
             item.get("last_played"), item.get("added_at"), _snap_size,
             protected=protected, favorite=jf_favorite,
             source_id=rating_key, jf_source_id=item.get("_jf_source_id"),
-            tmdb_id=tmdb_id, section_id=section_id,
+            tmdb_id=tmdb_id, imdb_id=imdb_id, section_id=section_id,
             path=_snap_key, resolution=item.get("video_resolution"),
             bitrate=item.get("bitrate"), video_codec=item.get("video_codec"),
             hardlinked=_snap_linked)
@@ -5745,6 +5780,7 @@ def build_candidates():
             source_id=c.get("rating_key") or _prev.get("source_id"),
             jf_source_id=c.get("_jf_source_id") or _prev.get("jf_source_id"),
             tmdb_id=c.get("tmdb_id") or _prev.get("tmdb_id"),
+            imdb_id=c.get("imdb_id") or _prev.get("imdb_id"),
             section_id=c.get("section_id") or _prev.get("section_id"),
             path=_key, resolution=c.get("resolution"), bitrate=c.get("bitrate"),
             video_codec=c.get("video_codec"))
@@ -6310,15 +6346,16 @@ def _refresh_snapshot_protection(rows) -> None:
     and re-admits it to the eligible queue. Fails closed: fetch_protected_paths /
     _jellyfin_* raise if a needed server is unreachable, so the caller flags the
     connection rather than reconciling against stale protection."""
-    p_paths, p_keys, p_tmdb = set(), set(), set()
+    p_paths, p_keys, p_imdb, p_tmdb = set(), set(), set(), set()
     if USE_PLEX:
-        p_paths, p_keys, _p_imdb, p_tmdb = fetch_protected_paths()
-    jf_ids, jf_paths, jf_tmdb = set(), set(), set()
+        p_paths, p_keys, p_imdb, p_tmdb = fetch_protected_paths()
+    jf_ids, jf_paths, jf_imdb, jf_tmdb = set(), set(), set(), set()
     if USE_JELLYFIN:
-        jf_ids, jf_paths, _jf_imdb, jf_tmdb = _jellyfin_protected_items()
+        jf_ids, jf_paths, jf_imdb, jf_tmdb = _jellyfin_protected_items()
     favorite_paths = _jellyfin_favorite_paths()   # {} unless Jellyfin + favorites protection
     is_protected = _make_protection_check(p_paths, p_keys, p_tmdb,
-                                          jf_ids, jf_paths, jf_tmdb, set())
+                                          jf_ids, jf_paths, jf_tmdb, set(),
+                                          plex_imdb=p_imdb, jf_imdb=jf_imdb)
     is_favorite = _make_protection_check(set(), set(), set(), set(), set(), set(), favorite_paths)
 
     for r in rows:
@@ -6356,7 +6393,7 @@ def _candidate_from_snapshot_row(row, key_by_resolved=None):
         "section_id": row.get("section_id"),
         "source": "jellyfin" if src.startswith("jf:") else "plex",
         "tmdb_id": row.get("tmdb_id"),
-        "imdb_id": None,
+        "imdb_id": row.get("imdb_id"),
         "imdb_rating": row.get("rating"),
         "imdb_votes": row.get("votes"),
         "release_year": row.get("year"),
@@ -6541,7 +6578,7 @@ def reconcile_from_snapshot(trigger="config change", *, refetch_protection=False
         f"{0 if redline_only else would_count} marked to the current target — no rescan.")
 
 
-def _revalidate_pending_marks(daily_deficit_bytes: int = 0) -> None:
+def _revalidate_pending_marks(daily_deficit_bytes: int = 0, *, persist_watch_updates: bool = True) -> None:
     """The summary's marked-queue maintenance, run three ways with identical cache
     effects: the 15-minute Summary tick, before a manual Cleanup's delete, and a
     Debug Cleanup (which does this same upkeep, then only PREVIEWS deletions).
@@ -6581,17 +6618,20 @@ def _revalidate_pending_marks(daily_deficit_bytes: int = 0) -> None:
             store.pop(key)
             gone_paths.add(key)
             changed = True
+    join = _snapshot_by_store_key(store)
     try:
-        plex_paths, plex_keys, _plex_imdb, plex_tmdb = fetch_protected_paths()
-        jf_ids, jf_paths, _jf_imdb, jf_tmdb = _jellyfin_protected_items()
-        # Robust match (path SET + tmdb), not an exact path string; else a
-        # newly-protected movie whose queue path differs by symlink/mount/case
-        # is never dropped from the queue.
+        plex_paths, plex_keys, plex_imdb, plex_tmdb = fetch_protected_paths()
+        jf_ids, jf_paths, jf_imdb, jf_tmdb = _jellyfin_protected_items()
+        jf_favorites = _jellyfin_favorite_paths()
+        # Robust match (path SET + rating_key/jf_id/imdb/tmdb + favorites), not
+        # an exact path string; else a newly-protected or newly-favorited movie
+        # whose queue path differs by symlink/mount/case is never dropped.
         is_protected = _make_protection_check(plex_paths, plex_keys, plex_tmdb,
-                                              jf_ids, jf_paths, jf_tmdb, set())
+                                              jf_ids, jf_paths, jf_tmdb, jf_favorites,
+                                              plex_imdb=plex_imdb, jf_imdb=jf_imdb)
         for key in list(store):
-            if is_protected(key, store[key] if isinstance(store[key], dict) else None):
-                entry = store[key]
+            entry = store[key] if isinstance(store[key], dict) else None
+            if is_protected(key, entry, join.get(key)):
                 log(f"Unmarked (protected now): {(entry.get('title') if isinstance(entry, dict) else None) or key}")
                 store.pop(key)
                 changed = True
@@ -6642,9 +6682,11 @@ def _revalidate_pending_marks(daily_deficit_bytes: int = 0) -> None:
 
     if changed:
         # One atomic write commits the re-sized/re-scored queue, the snapshot's
-        # refreshed plays, AND the removal of any physically-gone snapshot rows
-        # together, so they can never drift apart on a half-failure.
-        save_pending(store, snapshot_watch_updates=watch_updates,
+        # refreshed plays (unless suppressed right before _redline_fast_path so
+        # _confirmed_unwatched still sees the pre-watch baseline), AND the
+        # removal of any physically-gone snapshot rows together.
+        save_pending(store,
+                     snapshot_watch_updates=(watch_updates if persist_watch_updates else None),
                      snapshot_delete_paths=gone_paths)
 
 
@@ -6727,8 +6769,8 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
             "since Simulate) — running the full scan.")
         return False
     try:
-        plex_paths, plex_keys, _plex_imdb, plex_tmdb = fetch_protected_paths()
-        jf_ids, jf_paths, _jf_imdb, jf_tmdb = _jellyfin_protected_items()
+        plex_paths, plex_keys, plex_imdb, plex_tmdb = fetch_protected_paths()
+        jf_ids, jf_paths, jf_imdb, jf_tmdb = _jellyfin_protected_items()
         jf_favorites = _jellyfin_favorite_paths()
     except SystemExit:
         raise   # a Stop (SIGTERM) mid-fetch ends the run; it must never reroute into the full scan
@@ -6736,11 +6778,12 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
         log(f"Fast path unavailable: protection could not be verified ({e}) — "
             "running the full scan.")
         return False
-    # Robust protection match (path SET + rating_key/jf-id/tmdb), NOT an exact path
+    # Robust protection match (path SET + rating_key/jf-id/imdb/tmdb), NOT an exact path
     # string — the queue key and the fresh protection path can differ by mount /
     # symlink / case for the same physical file (dual-server, Unraid user-shares).
     is_protected = _make_protection_check(plex_paths, plex_keys, plex_tmdb,
-                                          jf_ids, jf_paths, jf_tmdb, jf_favorites)
+                                          jf_ids, jf_paths, jf_tmdb, jf_favorites,
+                                          plex_imdb=plex_imdb, jf_imdb=jf_imdb)
 
     # Fresh watch re-check: an emergency must never delete a movie watched since
     # it was marked. Fetch fresh watch data for the LEADING covering set (bounded
@@ -7081,8 +7124,8 @@ def _debug_cleanup_delete_preview(to_free_bytes):
             "the queue, then Debug Cleanup again.")
         return 0, 0, False, []
     try:
-        plex_paths, plex_keys, _plex_imdb, plex_tmdb = fetch_protected_paths()
-        jf_ids, jf_paths, _jf_imdb, jf_tmdb = _jellyfin_protected_items()
+        plex_paths, plex_keys, plex_imdb, plex_tmdb = fetch_protected_paths()
+        jf_ids, jf_paths, jf_imdb, jf_tmdb = _jellyfin_protected_items()
         jf_favorites = _jellyfin_favorite_paths()
     except SystemExit:
         raise
@@ -7092,7 +7135,8 @@ def _debug_cleanup_delete_preview(to_free_bytes):
     # Same robust match the real fast path uses (see _make_protection_check) so the
     # preview spares exactly what a real Cleanup would, not just exact-path matches.
     is_protected = _make_protection_check(plex_paths, plex_keys, plex_tmdb,
-                                          jf_ids, jf_paths, jf_tmdb, jf_favorites)
+                                          jf_ids, jf_paths, jf_tmdb, jf_favorites,
+                                          plex_imdb=plex_imdb, jf_imdb=jf_imdb)
 
     # Fresh watch re-check on the leading covering set (bounded, ~1.5x the target),
     # exactly like the real fast path; only movies CONFIRMED unwatched on fresh
@@ -7789,7 +7833,8 @@ def _report_debug_info(*, used_gb, max_gb, free_gb, library_gb,
                      if MAX_LIBRARY_GB is not None else 0.0)
     _fresh_headroom_gb = shared.pool_deficit_gb(used_gb, max_gb, None, None)
     if library_measure_fresh or _stale_cap_gb <= _fresh_headroom_gb:
-        _revalidate_pending_marks(_daily_deficit_bytes(used_gb, max_gb, library_gb))
+        _revalidate_pending_marks(_daily_deficit_bytes(used_gb, max_gb, library_gb),
+                                  persist_watch_updates=False)
     else:
         log("Marks left as-is this tick: the Library Size Cap dominates the deficit "
             "and this Summary reused a stored library measure — marks re-verify on "
@@ -8123,7 +8168,8 @@ def _run_gate(*, _manual_cleanup, _is_sim, daily_breach, redline_hit, immediate_
         # cap deficit (file-size optimized, on fresh watch data), persisting the
         # refreshed scores/plays. The delete below then consumes the covering prefix
         # from this freshly-maintained queue.
-        _revalidate_pending_marks(_daily_deficit_bytes(used_gb, max_gb, library_gb))
+        _revalidate_pending_marks(_daily_deficit_bytes(used_gb, max_gb, library_gb),
+                                  persist_watch_updates=False)
         # Incremental: delete from the standing cached queue (the SAME method as
         # the redline emergency and Debug Cleanup); no full library rescan. The
         # manual button ghosts until a Simulate has built a current plan, so this

@@ -85,10 +85,11 @@ CREATE TABLE IF NOT EXISTS movies (
     excluded     INTEGER,
     source_id    TEXT,
     jf_source_id TEXT,
-    -- tmdb_id / section_id are the Radarr identity an incremental forget needs, so
-    -- a queue the reconcile rebuilds from the snapshot keeps it. Untyped = BLOB
-    -- affinity to round-trip the exact int-or-str the media API returned.
+    -- tmdb_id / imdb_id / section_id are external IDs kept for protection
+    -- checks and Radarr forgets. Untyped = BLOB affinity to round-trip exact
+    -- int-or-str values.
     tmdb_id,
+    imdb_id,
     section_id,
     -- 'movie' or 'tv'. Every deletion path filters on it, so a TV row in the
     -- snapshot can never be swept into a movie plan.
@@ -139,6 +140,7 @@ CREATE TABLE IF NOT EXISTS queue (
     -- metadata cache) they get NO type = BLOB affinity to round-trip the exact
     -- int-or-str the API returned.
     tmdb_id,
+    imdb_id,
     section_id,
     -- Picture quality, so a delete from the queue makes the same Quality bias
     -- pick the plan did.
@@ -414,6 +416,7 @@ def _movie_row_to_dict(r) -> dict:
         "favorite": bool(r["favorite"]),
         "excluded": bool(r["excluded"]),
         "tmdb_id": r["tmdb_id"],
+        "imdb_id": r["imdb_id"],
         "section_id": r["section_id"],
         "media_type": r["media_type"] or "movie",
         "tv_status": r["tv_status"],
@@ -438,6 +441,7 @@ def _queue_row_to_entry(r) -> dict:
         "marked_at": r["marked_at"],
         "delay_days": r["delay_days"],
         "tmdb_id": r["tmdb_id"],
+        "imdb_id": r["imdb_id"],
         "section_id": r["section_id"],
         "resolution": r["resolution"],
         "bitrate": r["bitrate"] or 0,
@@ -454,11 +458,11 @@ def _queue_row_to_entry(r) -> dict:
 _MOVIE_COLUMNS = ("ord", "path", "title", "year", "rating", "votes", "plays",
                   "users", "last_played", "size_gb", "size_bytes", "added_at",
                   "protected", "favorite", "excluded", "source_id",
-                  "jf_source_id", "tmdb_id", "section_id", "media_type", "tv_status", "tv_episodes", "tv_episodes_watched", "tv_seasons", "tv_in_scope",
+                  "jf_source_id", "tmdb_id", "imdb_id", "section_id", "media_type", "tv_status", "tv_episodes", "tv_episodes_watched", "tv_seasons", "tv_in_scope",
                   "tv_scope_conflict", "resolution", "bitrate", "video_codec",
                   "hardlinked")
 _QUEUE_COLUMNS = ("path", "ord", "title", "score", "size_bytes", "marked_at",
-                  "delay_days", "tmdb_id", "section_id",
+                  "delay_days", "tmdb_id", "imdb_id", "section_id",
                   "resolution", "bitrate", "video_codec")
 
 
@@ -497,7 +501,7 @@ def _replace_type_rows(conn, media_type: str, rows_list) -> None:
           m.get("size_gb"), m.get("size_bytes"), m.get("added_at"),
           1 if m.get("protected") else 0, 1 if m.get("favorite") else 0,
           1 if m.get("excluded") else 0,
-          m.get("source_id"), m.get("jf_source_id"), m.get("tmdb_id"), m.get("section_id"),
+          m.get("source_id"), m.get("jf_source_id"), m.get("tmdb_id"), m.get("imdb_id"), m.get("section_id"),
           m.get("media_type") or media_type, m.get("tv_status"),
           m.get("tv_episodes"), m.get("tv_episodes_watched"),
           json.dumps(m["tv_seasons"]) if m.get("tv_seasons") else None,
@@ -563,7 +567,7 @@ def replace_queue(conn, entries: dict) -> None:
         # last rather than aborting the whole write on the PRIMARY KEY conflict.
         _insert_sql("queue", _QUEUE_COLUMNS, or_replace=True),
         [(str(path), i, e.get("title"), e.get("score"), e.get("size_bytes"),
-          e.get("marked_at"), e.get("delay_days"), e.get("tmdb_id"), e.get("section_id"),
+          e.get("marked_at"), e.get("delay_days"), e.get("tmdb_id"), e.get("imdb_id"), e.get("section_id"),
           e.get("resolution"), e.get("bitrate") or 0, e.get("video_codec"))
          for i, (path, e) in enumerate((entries or {}).items()) if isinstance(e, dict)],
     )
