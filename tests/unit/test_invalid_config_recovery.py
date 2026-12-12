@@ -173,5 +173,17 @@ finally:
 check("a reset is refused while a run is active", body.get("ok") is not True, body)
 check("...and the file is not touched", saved()["GRACE_PERIOD_DAYS"] == 2.5, saved())
 
+# ── QUALITY_BIAS and every shared numeric key must exist in defaults (B48) ──
+import shared as S  # noqa: E402
+missing_num_defaults = [k for k in S.NUMERIC_KEYS if k not in DEFAULTS]
+check("every shared numeric key has a default in default_config.json",
+      not missing_num_defaults, missing_num_defaults)
+write({**BASE, "QUALITY_BIAS": 150})
+code, body = reset()
+after = saved()
+check("an invalid QUALITY_BIAS resets cleanly without HTTP 500",
+      code == 200 and body.get("ok") is True and after.get("QUALITY_BIAS") == 0,
+      (code, body, after.get("QUALITY_BIAS")))
+
 print("RESULT:", "PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

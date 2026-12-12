@@ -164,6 +164,7 @@
       --bs-link-hover-color: var(--text-primary);
       --bs-link-hover-color-rgb: 236, 232, 223;
       --bs-primary-rgb: 142, 163, 206;
+      --bs-focus-ring-color: var(--bg-accent-strong);
     }
 
     :root[data-theme="light"] {
@@ -1683,9 +1684,13 @@
        the switch and range thumbs glowed stock Bootstrap blue. Fields and
        dropdowns keep their in-field ring in the same accent. */
     .btn:focus-visible, .btn-close:focus-visible, .btn-icon:focus-visible,
+    .accordion-button:focus-visible,
     .form-check-input:focus-visible, .form-range:focus-visible,
     .header-tabs a:focus-visible, a.pr-pill:focus-visible {
       outline: 2px solid var(--border-accent); outline-offset: 2px;
+    }
+    .pr-accordion .accordion-button:focus-visible {
+      outline-offset: -2px; position: relative; z-index: 2;
     }
     .btn-close:focus, .form-check-input:focus, .form-range:focus { box-shadow: none; }
     .form-check-input:focus { border-color: var(--border-accent); }

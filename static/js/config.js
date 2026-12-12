@@ -281,16 +281,6 @@ function syncSavedVisibilitySections() {
   _setConnectionGhost('sonarr-cleanup-box', !!_savedConfigHealth?.sonarr_connected);
   _applyConfigRuntimeLocks();
 }
-function _savedConnectionHasValues(names) {
-  return names.every(name => String(_savedConfig?.[name] || '').trim() !== '');
-}
-function _savedConnectionReady(names, connected) {
-  // Use the last saved/probed connection state for dependent-field gating.
-  // Do not lock Optional Radarr cleanup or Protected collections while the user
-  // is merely editing URL/API fields; wait until those edits are saved and the
-  // backend probe says the saved connection no longer works.
-  return !!connected && _savedConnectionHasValues(names);
-}
 
 // Where -webkit-text-security is available (Chromium/WebKit) we mask secret
 // fields as type=text so password managers never offer to "save" the API key.
@@ -673,6 +663,7 @@ function _canonicalConfig(cfg) {
   const monitorDirs = _monitorDirsFromConfig(cfg);
   return {
     RUN_MODE: cfg.RUN_MODE === 'headroom' ? 'headroom' : (cfg.RUN_MODE === 'off' ? 'off' : 'paused'),
+    PAUSE_CLEANUP_ON_STARTUP: cfg.PAUSE_CLEANUP_ON_STARTUP !== false,
     HEADROOM_GB: _numOrNull(cfg.HEADROOM_GB),
     REDLINE_GB: _numOrNull(cfg.REDLINE_GB),
     REDLINE_ONLY_MODE: !!cfg.REDLINE_ONLY_MODE,
@@ -2260,7 +2251,11 @@ function _applyInvalidConfigLock(issues) {
       }));
     }
   }
-  document.getElementById('cfg-accordion')?.classList.toggle('config-invalid-lock', locked);
+  const acc = document.getElementById('cfg-accordion');
+  if (acc) {
+    acc.classList.toggle('config-invalid-lock', locked);
+    acc.inert = locked;
+  }
   if (locked) {
     ['btn-save', 'btn-revert'].forEach(id => {
       const b = document.getElementById(id);
@@ -2294,8 +2289,23 @@ async function onResetInvalidClick() {
   if (btn) btn.disabled = false;
 }
 async function onBannerFullResetClick() {
-  if (!window.confirm('Reset MediaReducer to first-time setup? Settings, appearance, cache, and the library snapshot are wiped. Logs and deletion history are kept.')) return;
-  if (await _bannerPost('/api/config/reset', 'message')) window.location.href = '/';
+  const btn = document.getElementById('btn-reset-all-banner');
+  if (btn && btn.disabled) return;
+  const ok = await prConfirm({
+    title: 'Reset MediaReducer to first-time setup?',
+    body: 'Settings, appearance, cache, and the library snapshot are wiped. Logs and deletion history are kept.',
+    confirmText: 'Reset MediaReducer',
+    danger: true,
+  });
+  if (!ok) return;
+  if (btn) btn.disabled = true;
+  _bannerStatus('Resetting MediaReducer…');
+  if (await _bannerPost('/api/config/reset', 'message')) {
+    _bannerStatus('Done — redirecting…');
+    window.location.href = '/';
+    return;
+  }
+  if (btn) btn.disabled = false;
 }
 function _applyConfigHealth(d) {
   // A transient result (a fetch that never reached the server) paints the box
@@ -2311,10 +2321,10 @@ function _applyConfigHealth(d) {
   if (!box || !summary || !list) return;
 
   const cleanupEnabled = _optionalCleanupEnabled();
-  // A transient (network-failure) result carries no *_connected flags — fall
-  // back to the last real probe so one blip doesn't ghost the Radarr box.
-  const radarrReady = _savedConnectionReady(['RADARR_URL', 'RADARR_API_KEY'],
-    d.radarr_connected ?? (_lastConfigHealth && _lastConfigHealth.radarr_connected));
+  // Gate Optional Radarr cleanup on the last saved/probed Radarr connection
+  // state (so blank RADARR_URL using its default address still unlocks when
+  // connected, and unsaved form edits do not toggle the box prematurely).
+  const radarrReady = !!_savedConfigHealth?.radarr_connected;
   _clearConnectionHighlights();
   _applyConnectivityGating(radarrReady);
   if (d.radarr_cleanup_forced_disabled) {

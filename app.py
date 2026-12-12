@@ -11167,9 +11167,15 @@ def api_reset_invalid_config():
                     key = issue["key"]
                     if saved.get(key) == defaults.get(key):
                         for partner in partners.get(key, ()):
-                            saved[partner] = defaults[partner]
+                            if partner in defaults:
+                                saved[partner] = defaults[partner]
+                            else:
+                                saved.pop(partner, None)
                             fixed.append(partner)
-                    saved[key] = defaults[key]
+                    if key in defaults:
+                        saved[key] = defaults[key]
+                    else:
+                        saved.pop(key, None)
                     fixed.append(key)
             if fixed:
                 fixed = list(dict.fromkeys(fixed))
