@@ -131,6 +131,20 @@ def build(base: Path, spec: dict) -> dict:
                           for f in (lib / d).rglob("*") if f.is_file()) if monitor else 0
     _du = shutil.disk_usage(lib)
     _free_gb, _total_gb = _du.free / 1e9, _du.total / 1e9
+    # B7: On a nearly empty tmpfs (e.g. 8.06/8.10 GB free), placing REDLINE_GB
+    # between free and total leaves as little as ~20 MB margin — freeing any
+    # temp file between setup and run clears the breach. Write a small real
+    # ballast file outside /library when used space is <0.4 GB so free_gb sits
+    # comfortably below total_gb (and REDLINE_GB stays strictly <= total_gb).
+    if spec.get("redline_x_free") and (_total_gb - _free_gb) < 0.4 and _free_gb > 0.6:
+        ballast_mb = min(300, int(_free_gb * 200))
+        if ballast_mb > 0:
+            chunk = b"\x00" * (1024 * 1024)
+            with open(base / "_redline_ballast.bin", "wb") as bf:
+                for _ in range(ballast_mb):
+                    bf.write(chunk)
+            _du = shutil.disk_usage(lib)
+            _free_gb, _total_gb = _du.free / 1e9, _du.total / 1e9
     cfg = {
         "RUN_MODE": "paused", "USE_PLEX": False, "USE_JELLYFIN": True,
         "JELLYFIN_URL": "http://127.0.0.1:0", "JELLYFIN_API_KEY": "k",
@@ -141,15 +155,12 @@ def build(base: Path, spec: dict) -> dict:
         # Above 1.0 the floor is already breached and the trigger fires on every
         # machine; None leaves it disarmed, which is the default everywhere else.
         #
-        # Capped strictly BELOW total capacity: the threshold validator refuses
-        # a redline above what the filesystem could ever hold, and on a host
-        # more than half free, 2x free is above total — the armed floor then
-        # failed validation and the run aborted before deleting anything,
-        # which read as "redline did not delete" on exactly the healthiest
-        # runners. The midpoint of free and total is always above free (still
-        # breached, still fires) and always below total (still valid).
+        # Capped strictly BELOW total capacity so the 100% safety cap accepts it,
+        # while staying comfortably above free_gb (guaranteed by the ballast
+        # above on nearly-empty tmpfs).
         "REDLINE_GB": (round(min(_free_gb * float(spec["redline_x_free"]),
-                                 (_free_gb + _total_gb) / 2), 2)
+                                 max(_free_gb + 0.15, (_free_gb + _total_gb) / 2),
+                                 _total_gb - 0.05), 2)
                        if spec.get("redline_x_free") else None),
         # A fraction of what is monitored, so a run has a real, reachable
         # deficit. Scenarios that need BOTH media types to be taken ask for a

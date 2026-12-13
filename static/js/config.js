@@ -3250,13 +3250,6 @@ async function _fetchStatusOnce() {
   return r.ok ? await r.json() : null;
 }
 
-async function refreshLibrarySize() {
-  try {
-    const d = await _fetchStatusOnce();
-    if (d) _applyStatusPayload(d);
-  } catch (_) { /* the panel keeps saying "not measured yet" */ }
-}
-
 // After an action that kicks a background Summary (cache clear, IMDb refresh):
 // poll at 1s until it goes idle, so the meters and locks track the refresh
 // faster than the 4-second base poll. Awaitable — callers chain on completion.
