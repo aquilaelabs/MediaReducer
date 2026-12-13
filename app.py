@@ -42,6 +42,7 @@ import io
 import json
 import math
 import os
+import posixpath
 import sys
 import unicodedata
 import re
@@ -56,7 +57,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone as _utc_tz
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, quote_plus, urlencode, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -216,6 +217,9 @@ RADARR_SECTION_METHOD_LABELS = {
 }
 
 app = Flask(__name__)
+# Ceiling on incoming JSON/form request bodies so a misbehaving or malicious
+# client cannot exhaust memory with a multi-hundred-MB payload.
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
 
 @app.template_filter("commafy")
@@ -643,8 +647,9 @@ def _coerce_bool(value, *, default: bool = False) -> bool:
 
 
 def _normalize_library_path(value: str | None) -> str | None:
-    """Return a normalized path under the library root."""
-    root = FILESYSTEM_CHECK_PATH
+    """Return a normalized path strictly under the library root, or None if
+    blank or if '..' segments escape the library root."""
+    root = posixpath.normpath(str(FILESYSTEM_CHECK_PATH).replace("\\", "/"))
     root_name = root.rsplit("/", 1)[-1] or "library"
     raw = str(value or "").strip().replace("\\", "/")
     if not raw:
@@ -652,17 +657,27 @@ def _normalize_library_path(value: str | None) -> str | None:
     if raw in ("/", root, root_name):
         return root
     if raw.startswith(root + "/"):
-        suffix = raw[len(root) + 1:]
+        candidate = posixpath.normpath(raw)
     elif raw.startswith(root_name + "/"):
-        suffix = raw[len(root_name) + 1:]
+        candidate = posixpath.normpath(f"{root}/{raw[len(root_name) + 1:]}")
     elif raw.startswith("/"):
-        # Unknown absolute path outside the library root: its root can't be
-        # inferred, so keep only the library folder name.
-        suffix = raw.rstrip("/").split("/")[-1]
+        # Unknown absolute path outside the library root: normalize first so
+        # trailing '..' segments cannot smuggle a traversal, then keep only
+        # the leaf folder name under root.
+        norm_foreign = posixpath.normpath(raw)
+        if norm_foreign in ("/", ".", ".."):
+            return None
+        leaf = norm_foreign.rsplit("/", 1)[-1]
+        if not leaf or leaf in (".", ".."):
+            return None
+        candidate = posixpath.normpath(f"{root}/{leaf}")
     else:
-        suffix = raw.lstrip("/")
-    suffix = suffix.strip("/")
-    return f"{root}/{suffix}" if suffix else None
+        candidate = posixpath.normpath(f"{root}/{raw.lstrip('/')}")
+    if candidate == root:
+        return root
+    if not candidate.startswith(root + "/"):
+        return None
+    return candidate
 
 
 def _normalize_library_paths(cfg: dict) -> dict:
@@ -708,12 +723,14 @@ def _should_refresh_summary_after_config_save(saved_cfg: dict, new_cfg: dict) ->
 def _normalize_retention_scoring(cfg: dict) -> None:
     """Clamp the retention-score fields to their valid ranges."""
     try:
-        cfg["GRACE_PERIOD_DAYS"] = max(0, int(float(cfg.get("GRACE_PERIOD_DAYS", 30))))
-    except (TypeError, ValueError):
+        grace = _config_num(cfg.get("GRACE_PERIOD_DAYS", 30))
+        cfg["GRACE_PERIOD_DAYS"] = max(0, int(grace)) if grace is not None else 30
+    except (TypeError, ValueError, OverflowError):
         cfg["GRACE_PERIOD_DAYS"] = 30
     try:
-        cfg["SCORE_BALANCE"] = max(0, min(100, round(float(cfg.get("SCORE_BALANCE", 50)))))
-    except (TypeError, ValueError):
+        bal = _config_num(cfg.get("SCORE_BALANCE", 50))
+        cfg["SCORE_BALANCE"] = max(0, min(100, round(bal))) if bal is not None else 50
+    except (TypeError, ValueError, OverflowError):
         cfg["SCORE_BALANCE"] = 50
     cfg["MAX_IMDB_RATING"] = _clamp_max_imdb_rating(cfg.get("MAX_IMDB_RATING"))
     cfg["NEAR_TIE_PTS"] = _clamp_near_tie_pts(cfg.get("NEAR_TIE_PTS", 2))
@@ -732,11 +749,8 @@ def _clamp_max_imdb_rating(value):
     nothing, so it means the same as "no cutoff" rather than being an error."""
     if _is_blank(value):
         return None
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    if f <= 0:
+    f = _config_num(value)
+    if f is None or f <= 0:
         return None
     return round(min(10.0, f), 1)
 
@@ -746,28 +760,28 @@ def _clamp_near_tie_pts(value):
     file size optimization off, else clamp to 0.5–25."""
     if _is_blank(value):
         return None
-    try:
-        return round(max(0.5, min(25.0, float(value))), 1)
-    except (TypeError, ValueError):
+    f = _config_num(value)
+    if f is None:
         return None
+    return round(max(0.5, min(25.0, f)), 1)
 
 
 def _clamp_quality_bias(value):
     """Quality bias, 0–100 in whole steps: how far the pick inside the near-tie
     group leans from fewest titles toward lowest quality. Default 0 (off)."""
-    try:
-        return int(max(0, min(100, round(float(value)))))
-    except (TypeError, ValueError):
+    f = _config_num(value)
+    if f is None:
         return 0
+    return int(max(0, min(100, round(f))))
 
 
 def _clamp_staleness_months(value):
     """Max staleness window in months (the recency curve fades to 0 over it):
     a whole number clamped to 1–120, default 36."""
-    try:
-        return int(max(1, min(120, round(float(value)))))
-    except (TypeError, ValueError):
+    f = _config_num(value)
+    if f is None:
         return 36
+    return int(max(1, min(120, round(f))))
 
 
 # Hand-edit guard: config.json is only ever written by the GUI (which validates
@@ -864,6 +878,11 @@ def _config_file_issues(saved: dict) -> list[dict]:
         v = saved["MONITOR_DIRS"]
         if not isinstance(v, list) or any(not isinstance(x, str) or not x.strip() for x in v):
             bad("MONITOR_DIRS", "must be a list of path strings")
+        elif any(
+            ".." in x.replace("\\", "/").split("/") or _normalize_library_path(x) is None
+            for x in v
+        ):
+            bad("MONITOR_DIRS", f"must stay inside {FILESYSTEM_CHECK_PATH} (no '..' traversal)")
     if "MOVIE_EXTENSIONS" in saved:
         v = saved["MOVIE_EXTENSIONS"]
         if not isinstance(v, list) or not v or any(
@@ -1048,25 +1067,33 @@ def _copy_config(cfg: dict) -> dict:
 
 
 def load_config() -> dict:
-    """The runtime config, memoized by config.json's (mtime, size): a single
-    /api/status poll asks for it hundreds of times (every timestamp render calls
-    it for the display format), and the file only changes on save. Each call
-    returns a fresh copy so callers can mutate it freely; the parse + GUI-rule
-    validation runs once per file version, not once per consult."""
+    """The runtime config, memoized by config.json's (dev, ino, mtime_ns, size):
+    a single /api/status poll asks for it hundreds of times (every timestamp
+    render calls it for the display format), and the file only changes on save.
+    Each call returns a fresh copy so callers can mutate it freely; the parse +
+    GUI-rule validation runs once per file version, not once per consult."""
     global _CONFIG_FILE_ISSUES
     try:
         st = CONFIG_PATH.stat()
-        key = (st.st_mtime_ns, st.st_size)
+        key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         key = None   # missing file (fresh install); a stable, memoizable state
     with _config_memo_lock:
         if _config_memo["key"] == key and _config_memo["cfg"] is not None:
-            _CONFIG_FILE_ISSUES = _config_memo["issues"]
+            _CONFIG_FILE_ISSUES = list(_config_memo["issues"])
             return _copy_config(_config_memo["cfg"])
     cfg, issues = _build_config()
+    try:
+        st2 = CONFIG_PATH.stat()
+        key2 = (st2.st_dev, st2.st_ino, st2.st_mtime_ns, st2.st_size)
+    except OSError:
+        key2 = None
     with _config_memo_lock:
-        _config_memo.update({"key": key, "cfg": cfg, "issues": issues})
-    _CONFIG_FILE_ISSUES = issues
+        if key2 == key:
+            _config_memo.update({"key": key, "cfg": cfg, "issues": list(issues)})
+        else:
+            _config_memo.update({"key": None, "cfg": None, "issues": []})
+        _CONFIG_FILE_ISSUES = list(issues)
     return _copy_config(cfg)
 
 
@@ -1109,6 +1136,8 @@ def save_config(cfg: dict, *, overwrite_invalid: bool = False) -> bool:
                       "until they are reset.", file=sys.stderr)
                 return False
         _atomic_write_json(CONFIG_PATH, cfg, indent=2)
+        with _config_memo_lock:
+            _config_memo.update({"key": None, "cfg": None, "issues": []})
     return True
 
 
@@ -3400,13 +3429,16 @@ def disk_stats() -> dict | None:
 
 
 def _coerce_float(value) -> tuple[float | None, bool]:
-    """Return (number, ok)."""
-    if value is None:
+    """Return (finite_number, ok). Rejects bool, NaN, and +/-inf."""
+    if value is None or isinstance(value, bool):
         return None, False
     try:
-        return float(value), True
+        num = float(value)
     except (TypeError, ValueError):
         return None, False
+    if not math.isfinite(num):
+        return None, False
+    return num, True
 
 
 
@@ -6559,10 +6591,13 @@ def _resolve_media_path_explained(path_str: str | None, expected_size=0):
     if not raw:
         return None, "empty path"
     library_root = Path(FILESYSTEM_CHECK_PATH)
-    library_s = str(library_root)
+    library_s = posixpath.normpath(str(library_root).replace("\\", "/"))
+    norm_raw = posixpath.normpath(raw)
 
     if raw == library_s or raw.startswith(library_s + "/"):
-        rel = raw[len(library_s):].lstrip("/")
+        if norm_raw != library_s and not norm_raw.startswith(library_s + "/"):
+            return None, f"path escapes {library_s}"
+        rel = norm_raw[len(library_s):].lstrip("/")
         candidate = library_root / rel if rel else library_root
         if candidate.exists():
             return candidate, f"already under {library_s}"
@@ -6574,7 +6609,7 @@ def _resolve_media_path_explained(path_str: str | None, expected_size=0):
         expected = int(expected_size) if expected_size else 0
     except (TypeError, ValueError):
         expected = 0
-    parts = [part for part in raw.split("/") if part]
+    parts = [part for part in norm_raw.split("/") if part and part not in (".", "..")]
     if len(parts) < 2:
         return None, "a bare name with no folder is never matched (it could be a different film)"
     idx = _media_fingerprint_index()
@@ -7865,11 +7900,11 @@ def api_debug_cache():
         marked = sum(1 for e in entries.values() if isinstance(e, dict) and e.get("marked_at") is not None)
         lines.append(f"pending (deletion queue): schema={pend.get('schema')} | {len(entries)} entries | "
                      f"{marked} marked (delay clock running) | {len(entries) - marked} eligible")
-        stamp = pend.get("plan_config")
-        if isinstance(stamp, dict):
-            lines.append("  plan_config stamp: " + ", ".join(f"{k}={v}" for k, v in sorted(stamp.items())))
+        plan_stamp = pend.get("plan_config")
+        if isinstance(plan_stamp, dict):
+            lines.append("  plan_config stamp: " + ", ".join(f"{k}={v}" for k, v in sorted(plan_stamp.items())))
         else:
-            lines.append(f"  plan_config stamp: {stamp!r}")
+            lines.append(f"  plan_config stamp: {plan_stamp!r}")
         if pend.get("monitor_dirs") is not None:
             lines.append(f"  monitor_dirs: {pend.get('monitor_dirs')}")
         _cap = 200
@@ -7938,6 +7973,41 @@ _REPORT_SECRET_KEYS = ("TAUTULLI_API_KEY", "PLEX_TOKEN", "JELLYFIN_API_KEY",
 _DEBUG_TEXT_PATHS = ("/api/debug/", "/api/collections")
 
 
+def _secret_variants(secret: str, *, min_len: int = 1) -> list[str]:
+    """Raw, URL-encoded, and JSON-escaped encodings of a secret string,
+    ordered longest-first so replacements match encoded forms before substrings."""
+    v = str(secret or "").strip()
+    if len(v) < min_len:
+        return []
+    seen: list[str] = []
+    for cand in (v, quote(v, safe=""), quote_plus(v), json.dumps(v)[1:-1]):
+        if len(cand) >= min_len and cand not in seen:
+            seen.append(cand)
+    seen.sort(key=len, reverse=True)
+    return seen
+
+
+def _imdb_url_secret_variants(url: str, *, min_len: int = 1) -> list[str]:
+    """Extract credential/userinfo variants from a custom IMDB_RATINGS_URL."""
+    raw = str(url or "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return []
+    if not parsed.username and not parsed.password:
+        return []
+    out: list[str] = []
+    for piece in (raw, parsed.password or "", parsed.username or "",
+                  f"{parsed.username or ''}:{parsed.password or ''}"):
+        for cand in _secret_variants(piece, min_len=min_len):
+            if cand not in out:
+                out.append(cand)
+    out.sort(key=len, reverse=True)
+    return out
+
+
 @app.after_request
 def _scrub_debug_secrets(response):
     try:
@@ -7947,16 +8017,22 @@ def _scrub_debug_secrets(response):
             return response
         body = response.get_data(as_text=True)
         cfg = load_config()
-        found = False
+        replacements: list[tuple[str, str]] = []
         for key in _REPORT_SECRET_KEYS:
             value = cfg.get(key)
             for v in (value if isinstance(value, list) else [value]):
-                v = str(v or "").strip()
                 # Short values are not credentials and would maul ordinary text
                 # if replaced; every real key here is far longer.
-                if len(v) >= 8 and v in body:
-                    body = body.replace(v, f"<{key.lower()}>")
-                    found = True
+                for cand in _secret_variants(str(v or ""), min_len=8):
+                    replacements.append((cand, f"<{key.lower()}>"))
+        for cand in _imdb_url_secret_variants(str(cfg.get("IMDB_RATINGS_URL") or ""), min_len=4):
+            replacements.append((cand, "<imdb_ratings_url>"))
+        replacements.sort(key=lambda t: -len(t[0]))
+        found = False
+        for needle, placeholder in replacements:
+            if needle in body:
+                body = body.replace(needle, placeholder)
+                found = True
         if found:
             response.set_data(body)
     except Exception:
@@ -7982,14 +8058,20 @@ class _ReportSanitizer:
             # Python repr would scrub nothing. Each element is its own secret.
             values = value if isinstance(value, list) else [value]
             for v in values:
-                v = str(v or "").strip()
-                if v:
-                    self._scrub.append((v, f"<{key.lower()}>"))
+                for cand in _secret_variants(str(v or "")):
+                    self._scrub.append((cand, f"<{key.lower()}>"))
+        default_imdb_url = str(_CONFIG_DEFAULTS.get("IMDB_RATINGS_URL") or "").strip()
         for key in _REPORT_URL_KEYS:
             value = str(cfg.get(key) or "").strip()
-            if not value or key == "IMDB_RATINGS_URL":
+            if not value:
                 continue
-            self._scrub.append((value, f"<{key.lower()}>"))
+            if key == "IMDB_RATINGS_URL":
+                for cand in _imdb_url_secret_variants(value):
+                    self._scrub.append((cand, "<imdb_ratings_url>"))
+                if value == default_imdb_url:
+                    continue
+            for cand in _secret_variants(value):
+                self._scrub.append((cand, f"<{key.lower()}>"))
             try:
                 host = urlparse(value).hostname
             except Exception:
@@ -8116,7 +8198,14 @@ def _build_debug_report() -> str:
         value = cfg.get(key)
         if key in _REPORT_SECRET_KEYS:
             add(f"  {key} = {'<set>' if str(value or '').strip() else '(blank)'}")
-        elif key in _REPORT_URL_KEYS and key != "IMDB_RATINGS_URL":
+        elif key == "IMDB_RATINGS_URL":
+            _default_imdb = str(_CONFIG_DEFAULTS.get("IMDB_RATINGS_URL") or "").strip()
+            _raw_imdb = str(value or "").strip()
+            if _raw_imdb == _default_imdb:
+                add(f"  {key} = {_raw_imdb!r}")
+            else:
+                add(f"  {key} = {s.url(_raw_imdb)}")
+        elif key in _REPORT_URL_KEYS:
             _eff = str(_eff_urls.get(CONNECTION_FORM_FIELD_MAP.get(key, "")) or "").strip()
             if not str(value or "").strip() and _eff:
                 add(f"  {key} = {s.url(_eff)} (default — the saved field is blank)")
@@ -9092,13 +9181,30 @@ def _refresh_connection_health_cache(cfg: dict | None = None, *, probe: bool = T
             "required_tooltip": "Connection check failed.",
             "invalid_config": list(_CONFIG_FILE_ISSUES),
         }
-    with _connection_health_cache_lock:
-        _connection_health_cache.update({
-            "signature": sig,
-            "health": health,
-            "checked_at": time.time(),
-        })
+    if not getattr(_health_cache_defer_tls, "defer", False):
+        with _connection_health_cache_lock:
+            _connection_health_cache.update({
+                "signature": sig,
+                "health": health,
+                "checked_at": time.time(),
+            })
     return health
+
+
+_health_cache_defer_tls = threading.local()
+
+
+@contextlib.contextmanager
+def _defer_health_cache_writes():
+    """Suppress writes to _connection_health_cache inside the calling thread
+    until the caller commits them (used by api_save_config so rejected saves
+    never poison the global connection health cache)."""
+    prev = getattr(_health_cache_defer_tls, "defer", False)
+    _health_cache_defer_tls.defer = True
+    try:
+        yield
+    finally:
+        _health_cache_defer_tls.defer = prev
 
 
 def _kick_startup_health_check_and_summary(cfg: dict | None = None):
@@ -9149,7 +9255,7 @@ def _connection_health_for_ui(cfg: dict | None = None) -> dict:
 _HEALTH_REPROBE_AFTER_SECONDS = SCHEDULE_INTERVAL_MINUTES * 60
 
 
-def _health_for_config_save(cfg: dict, *, update_cache: bool = True) -> dict:
+def _health_for_config_save(cfg: dict) -> dict:
     """The connection health a save acts on, probed only when it could have moved.
 
     Probing every service on every save would catch a connection that failed
@@ -9178,9 +9284,7 @@ def _health_for_config_save(cfg: dict, *, update_cache: bool = True) -> dict:
             and cached.get("probed") and cached.get("critical_ok")
             and (time.time() - checked_at) < _HEALTH_REPROBE_AFTER_SECONDS):
         return cached
-    if update_cache:
-        return _refresh_connection_health_cache(cfg, probe=True)
-    return _connection_health_state(cfg, probe=True)
+    return _refresh_connection_health_cache(cfg, probe=True)
 
 
 def _norm_service_path(value: str | None) -> str:
@@ -11527,6 +11631,19 @@ def _coerce_notify_fields(cfg: dict, saved_cfg: dict) -> None:
     cfg["NOTIFY_CUSTOM_URLS"] = [str(u).strip() for u in _custom if str(u).strip()]
 
 
+_INFRASTRUCTURE_CONFIG_KEYS = frozenset({
+    "OUTPUT_DIR", "CHECK_PATH", "TAUTULLI_APPDATA", "RADARR_APPDATA", "SONARR_APPDATA",
+})
+_CLIENT_LAST_VALUE_KEYS = frozenset({
+    "_HEADROOM_GB_LAST", "_REDLINE_GB_LAST", "_MAX_LIBRARY_GB_LAST",
+    "_MAX_IMDB_RATING_LAST", "_NEAR_TIE_PTS_LAST",
+})
+_CLIENT_EDITABLE_CONFIG_KEYS = (
+    (frozenset(_CONFIG_DEFAULTS.keys()) | frozenset(notify.CONFIG_KEYS) | _CLIENT_LAST_VALUE_KEYS)
+    - _INFRASTRUCTURE_CONFIG_KEYS
+)
+
+
 @app.route("/api/config", methods=["POST"])
 def api_save_config():
     try:
@@ -11535,11 +11652,19 @@ def api_save_config():
         blocked = _invalid_config_response()
         if blocked:
             return blocked
-        cfg = request.get_json(force=True)
-        if cfg is None:
+        raw_cfg = request.get_json(force=True)
+        if not isinstance(raw_cfg, dict):
             return jsonify({"ok": False, "error": "Invalid JSON"}), 400
+        # Filter incoming payload to the explicit user-editable allowlist so
+        # arbitrary keys and forged internal _-prefixed keys cannot be persisted.
+        cfg = {k: v for k, v in raw_cfg.items() if k in _CLIENT_EDITABLE_CONFIG_KEYS}
 
         saved_cfg = load_config()
+        for _rk in RADARR_SECTION_CACHE_KEYS:
+            if _rk in saved_cfg:
+                cfg[_rk] = saved_cfg[_rk]
+        if saved_cfg.get("_TIME_ZONE_AUTODETECTED"):
+            cfg["_TIME_ZONE_AUTODETECTED"] = True
         cfg = _preserve_connection_onboarding_flags(cfg, saved_cfg)
         # Filtering & Scoring lives on its own page (/explorer, saved via
         # /api/score-config). The Config form doesn't send those fields, so carry the
@@ -11627,17 +11752,15 @@ def api_save_config():
             and _threshold_snapshot(cfg) != _threshold_snapshot(saved_cfg)
         )
 
-        try:
-            headroom_gb = float(cfg.get("HEADROOM_GB"))
-        except (TypeError, ValueError):
+        headroom_gb, headroom_ok = _coerce_float(cfg.get("HEADROOM_GB"))
+        if not headroom_ok or headroom_gb is None:
             return jsonify({"ok": False, "error": "Headroom must be a number of GB (blank = 0)."}), 400
         if headroom_gb < 0:
             return jsonify({"ok": False, "error": "The Headroom target must be zero or greater."}), 400
 
         if cfg.get("REDLINE_GB") is not None:
-            try:
-                redline_gb = float(cfg.get("REDLINE_GB"))
-            except (TypeError, ValueError):
+            redline_gb, redline_ok = _coerce_float(cfg.get("REDLINE_GB"))
+            if not redline_ok or redline_gb is None:
                 return jsonify({"ok": False, "error": "Enter a Redline value or disable it."}), 400
             if redline_gb <= 0:
                 return jsonify({"ok": False, "error": "The Redline floor must be greater than zero, or turned off."}), 400
@@ -11655,9 +11778,8 @@ def api_save_config():
         # is armed, so nothing needs refusing here.
         cfg["REDLINE_ONLY_MODE"] = headroom_gb <= 0
 
-        try:
-            max_headroom_pct = float(cfg.get("MAX_HEADROOM_PCT", 15))
-        except (TypeError, ValueError):
+        max_headroom_pct, max_pct_ok = _coerce_float(cfg.get("MAX_HEADROOM_PCT", 15))
+        if not max_pct_ok or max_headroom_pct is None:
             return jsonify({"ok": False, "error": "Enter a valid safety percentage."}), 400
         if max_headroom_pct <= 0:
             return jsonify({"ok": False, "error": "The safety percentage must be greater than zero."}), 400
@@ -11667,11 +11789,8 @@ def api_save_config():
             return jsonify({"ok": False, "error": "The Headroom safety percentage cannot exceed 100."}), 400
 
         if cfg.get("MAX_LIBRARY_GB") is not None:
-            try:
-                cap_ok = float(cfg.get("MAX_LIBRARY_GB")) > 0
-            except (TypeError, ValueError):
-                cap_ok = False
-            if not cap_ok:
+            cap_val, cap_num_ok = _coerce_float(cfg.get("MAX_LIBRARY_GB"))
+            if not cap_num_ok or cap_val is None or cap_val <= 0:
                 return jsonify({"ok": False, "error": "Enter a Library Size Cap value or disable it."}), 400
 
 
@@ -11681,32 +11800,31 @@ def api_save_config():
         raw_delay = cfg.get("DELETE_DELAY_DAYS", 1)
         if _is_blank(raw_delay):
             raw_delay = 1
-        try:
-            delay_f = float(raw_delay)
-        except (TypeError, ValueError):
+        delay_f, delay_ok = _coerce_float(raw_delay)
+        if not delay_ok or delay_f is None:
             return jsonify({"ok": False, "error": "Deletion delay must be a whole number of days."}), 400
         if not delay_f.is_integer() or not 1 <= delay_f <= 365:
             return jsonify({"ok": False, "error": "Deletion delay must be a whole number of days from 1 to 365."}), 400
         cfg["DELETE_DELAY_DAYS"] = int(delay_f)
 
-        try:
-            grace = int(float(cfg.get("GRACE_PERIOD_DAYS", 30)))
-        except (TypeError, ValueError):
+        grace_f, grace_ok = _coerce_float(cfg.get("GRACE_PERIOD_DAYS", 30))
+        if not grace_ok or grace_f is None:
             return jsonify({"ok": False, "error": "Minimum age (grace period) must be a whole number of days."}), 400
+        grace = int(grace_f)
         if grace < 0:
             return jsonify({"ok": False, "error": "Minimum age (grace period) must be zero or greater."}), 400
         cfg["GRACE_PERIOD_DAYS"] = grace
-        try:
-            cfg["SCORE_BALANCE"] = max(0, min(100, round(float(cfg.get("SCORE_BALANCE", 50)))))
-        except (TypeError, ValueError):
+        bal_f, bal_ok = _coerce_float(cfg.get("SCORE_BALANCE", 50))
+        if not bal_ok or bal_f is None:
             return jsonify({"ok": False, "error": "Score balance must be a number from 0 to 100."}), 400
+        cfg["SCORE_BALANCE"] = max(0, min(100, round(bal_f)))
         raw_cutoff = cfg.get("MAX_IMDB_RATING")
         if not _is_blank(raw_cutoff):
-            try:
-                if float(raw_cutoff) <= 0:
-                    return jsonify({"ok": False, "error": "Maximum IMDb rating must be above 0 — disable it instead."}), 400
-            except (TypeError, ValueError):
+            cutoff_f, cutoff_ok = _coerce_float(raw_cutoff)
+            if not cutoff_ok or cutoff_f is None:
                 return jsonify({"ok": False, "error": "Maximum IMDb rating must be a number above 0, up to 10, or disabled."}), 400
+            if cutoff_f <= 0:
+                return jsonify({"ok": False, "error": "Maximum IMDb rating must be above 0 — disable it instead."}), 400
         cfg["MAX_IMDB_RATING"] = _clamp_max_imdb_rating(raw_cutoff)
     
         cfg["PROTECT_JELLYFIN_FAVORITES"] = _coerce_bool(cfg.get("PROTECT_JELLYFIN_FAVORITES"))
@@ -11748,8 +11866,8 @@ def api_save_config():
 
         # Connection health for this save; probed without mutating global caches
         # or spawning background DB writers until validation + save_config succeed (B49).
-        with _capture_verdict_updates() as _save_verdict_buf:
-            save_health = _health_for_config_save(cfg, update_cache=False)
+        with _capture_verdict_updates() as _save_verdict_buf, _defer_health_cache_writes():
+            save_health = _health_for_config_save(cfg)
 
             # A selected server whose API didn't connect on this save (bad credentials,
             # unreachable, blank key) is deselected automatically; the user re-enables it
@@ -11851,7 +11969,16 @@ def api_save_config():
                 }), 400
 
         # An empty MONITOR_DIRS is valid and means "manage nothing" until the
-        # user explicitly adds at least one monitored library path.
+        # user explicitly adds at least one monitored library path. Reject any
+        # '..' traversal or path that escapes the library root before normalizing.
+        raw_monitor_dirs = cfg.get("MONITOR_DIRS", [])
+        if raw_monitor_dirs is not None:
+            if not isinstance(raw_monitor_dirs, list):
+                return jsonify({"ok": False, "error": "Monitored directories must be a list of paths."}), 400
+            for _raw_dir in raw_monitor_dirs:
+                _s = str(_raw_dir or "").strip().replace("\\", "/")
+                if ".." in _s.split("/") or (_s and _normalize_library_path(_s) is None):
+                    return jsonify({"ok": False, "error": f"Monitored directories must stay inside {FILESYSTEM_CHECK_PATH}."}), 400
         _normalize_library_paths(cfg)
 
         base = Path(FILESYSTEM_CHECK_PATH).resolve(strict=False)
@@ -11911,10 +12038,10 @@ def api_save_config():
                 _clear_radarr_section_detection_cache(cfg)
 
         # Logging settings (Advanced)
-        try:
-            cfg["LOG_RETENTION_DAYS"] = max(0, int(float(cfg.get("LOG_RETENTION_DAYS", 30))))
-        except (TypeError, ValueError):
+        log_ret_f, log_ret_ok = _coerce_float(cfg.get("LOG_RETENTION_DAYS", 30))
+        if not log_ret_ok or log_ret_f is None:
             return jsonify({"ok": False, "error": "Keep run logs for: enter a whole number of days (0 = keep forever)."}), 400
+        cfg["LOG_RETENTION_DAYS"] = max(0, int(log_ret_f))
         cfg["KEEP_INTERRUPTED_LOGS"] = bool(cfg.get("KEEP_INTERRUPTED_LOGS"))
         cfg["DEBUG_MODE"] = bool(cfg.get("DEBUG_MODE"))
 
@@ -11922,10 +12049,10 @@ def api_save_config():
 
         # IMDb refresh interval: the file validator requires >= 1, so clamp here too —
         # otherwise a blank/0 saves fine, then the next load flags it and locks the app.
-        try:
-            cfg["IMDB_RATINGS_MAX_AGE_DAYS"] = max(1, int(float(cfg.get("IMDB_RATINGS_MAX_AGE_DAYS", 7))))
-        except (TypeError, ValueError):
+        imdb_age_f, imdb_age_ok = _coerce_float(cfg.get("IMDB_RATINGS_MAX_AGE_DAYS", 7))
+        if not imdb_age_ok or imdb_age_f is None:
             return jsonify({"ok": False, "error": "IMDb refresh interval must be a whole number of days (1 or more)."}), 400
+        cfg["IMDB_RATINGS_MAX_AGE_DAYS"] = max(1, int(imdb_age_f))
 
         # Server software (Plex / Jellyfin). Missing/wrong credentials never block a
         # save — the health check flags them, dependent features lock, and runs stay
@@ -12124,6 +12251,9 @@ def api_imdb_status():
     return jsonify(state)
 
 
+_imdb_download_lock = threading.Lock()
+
+
 @app.route("/api/imdb/download", methods=["POST"])
 def api_imdb_download():
     """Force-download the latest IMDb ratings TSV, throttled to once every 24 hours."""
@@ -12133,40 +12263,45 @@ def api_imdb_download():
     if _run_active:
         return _run_active_response(status=_imdb_download_state())
 
-    status = _imdb_download_state()
-    if status.get("exists") and status.get("download_locked"):
-        return jsonify({
-            "ok": False,
-            "message": "IMDb ratings were already downloaded within the last 24 hours.",
-            "status": status,
-        }), 429
+    with _imdb_download_lock:
+        if _run_active:
+            return _run_active_response(status=_imdb_download_state())
+        status = _imdb_download_state()
+        if status.get("exists") and status.get("download_locked"):
+            return jsonify({
+                "ok": False,
+                "message": "IMDb ratings were already downloaded within the last 24 hours.",
+                "status": status,
+            }), 429
 
-    try:
-        cfg = load_config()
-        url = _validate_imdb_url(cfg.get("IMDB_RATINGS_URL"))
-        target = imdb_ratings_path()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".tmp")
-
-        tsv_data = _download_imdb_gz(url)
-        if not tsv_data.startswith(b"tconst\taverageRating\tnumVotes"):
-            raise ValueError("Downloaded file did not look like the IMDb title.ratings.tsv dataset.")
-
-        tmp.write_bytes(tsv_data)
-        tmp.replace(target)
-
-        new_status = _imdb_download_state()
-        return jsonify({
-                "ok": True,
-            "message": f"IMDb ratings downloaded and extracted ({new_status.get('size_mb')} MB).",
-            "status": new_status,
-        })
-    except Exception as e:
+        tmp = None
         try:
-            imdb_ratings_path().with_name(imdb_ratings_path().name + ".tmp").unlink(missing_ok=True)
-        except Exception:
-            pass
-        return jsonify({"ok": False, "message": str(e), "status": _imdb_download_state()}), 400
+            cfg = load_config()
+            url = _validate_imdb_url(cfg.get("IMDB_RATINGS_URL"))
+            target = imdb_ratings_path()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+
+            tsv_data = _download_imdb_gz(url)
+            if not tsv_data.startswith(b"tconst\taverageRating\tnumVotes"):
+                raise ValueError("Downloaded file did not look like the IMDb title.ratings.tsv dataset.")
+
+            tmp.write_bytes(tsv_data)
+            tmp.replace(target)
+
+            new_status = _imdb_download_state()
+            return jsonify({
+                "ok": True,
+                "message": f"IMDb ratings downloaded and extracted ({new_status.get('size_mb')} MB).",
+                "status": new_status,
+            })
+        except Exception as e:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            return jsonify({"ok": False, "message": str(e), "status": _imdb_download_state()}), 400
 
 @app.route("/api/cache/status")
 def api_cache_status():
@@ -12624,7 +12759,7 @@ def _extract_log_section(lines: list, kind: str):
 
     # Each stage opens on its one-line "====== TITLE ======" banner; a section
     # runs from its banner to the next later-ordered section's banner.
-    starts = {k: idx.get(k) for k in ("scan", "eligible", "deletions", "summary")}
+    starts = {k: idx.get(k) for k in ("library", "scan", "eligible", "deletions", "summary")}
     start = starts[kind]
 
     if kind == "summary":
@@ -12641,7 +12776,7 @@ def _extract_log_section(lines: list, kind: str):
     return True, "".join(lines[start:end][:_LOG_SECTION_MAX_LINES])
 
 
-_SECTION_ORDER = {"scan": 0, "eligible": 1, "deletions": 2, "summary": 3}
+_SECTION_ORDER = {"library": 0, "scan": 1, "eligible": 2, "deletions": 3, "summary": 4}
 
 
 def _log_content_stamp(p: Path) -> str:
@@ -12771,7 +12906,18 @@ def api_logs_archived():
 def api_logs_archived_file(filename):
     d = logs_dir()
     try:
-        return send_from_directory(d, filename, as_attachment=False)
+        if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+            return jsonify({"error": "File not found"}), 404
+        candidate = d / filename
+        if candidate.suffix.lower() != ".log" or candidate.is_symlink() or not candidate.is_file():
+            return jsonify({"error": "File not found"}), 404
+        base_resolved = d.resolve(strict=True)
+        cand_resolved = candidate.resolve(strict=True)
+        cand_resolved.relative_to(base_resolved)
+        resp = send_from_directory(d, filename, as_attachment=False, mimetype="text/plain")
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
     except Exception:
         return jsonify({"error": "File not found"}), 404
 

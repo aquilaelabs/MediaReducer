@@ -109,6 +109,7 @@ import calendar
 import contextlib
 import datetime as _dt
 import os as _os
+import posixpath
 import gzip
 import hashlib
 import io
@@ -116,6 +117,7 @@ import json
 import re
 import shutil
 import signal
+import threading
 import time
 
 
@@ -1775,17 +1777,22 @@ def resolve_under_library(path_str, expected_size=None):
         expected = 0
 
     # Already a real /library path (e.g. Plex itself points at /library) —
-    # and when nothing exists at the stated nesting, fall THROUGH to the
-    # fingerprint ladder like any other prefix: a server sharing our mount
-    # doesn't exempt its stale layout from folder+name matching.
-    if raw == str(LIBRARY_ROOT) or raw.startswith(str(LIBRARY_ROOT) + "/"):
-        rel = raw[len(str(LIBRARY_ROOT)):].lstrip("/")
+    # normalize '..' segments first and refuse any path that escapes LIBRARY_ROOT.
+    # When nothing exists at the stated nesting, fall THROUGH to the fingerprint
+    # ladder like any other prefix: a server sharing our mount doesn't exempt
+    # its stale layout from folder+name matching.
+    library_s = posixpath.normpath(str(LIBRARY_ROOT).replace("\\", "/"))
+    norm_raw = posixpath.normpath(raw)
+    if raw == library_s or raw.startswith(library_s + "/"):
+        if norm_raw != library_s and not norm_raw.startswith(library_s + "/"):
+            return None
+        rel = norm_raw[len(library_s):].lstrip("/")
         p = LIBRARY_ROOT / rel if rel else LIBRARY_ROOT
         if p.exists():
             _LAST_RESOLVE_RUNG = "prefix"
             return p
 
-    parts = [seg for seg in raw.split("/") if seg]
+    parts = [seg for seg in norm_raw.split("/") if seg and seg not in (".", "..")]
     if len(parts) < 2:
         return None
 
@@ -1833,24 +1840,28 @@ def monitored_roots():
     The subtrees under /library the script is allowed to manage. An empty
     MONITOR_DIRS is intentionally a safe no-op: manage nothing until the user
     explicitly adds at least one library path. Entries may be absolute
-    (/library/Movies) or bare names (Movies).
+    (/library/Movies) or bare names (Movies). Any '..' traversal escaping
+    LIBRARY_ROOT is rejected.
     """
+    root_s = posixpath.normpath(str(LIBRARY_ROOT).replace("\\", "/"))
+    root_name = root_s.rsplit("/", 1)[-1] or "library"
     roots = []
     for d in MONITOR_DIRS:
         s = str(d).strip().replace("\\", "/")
         if not s:
             continue
-        if s in ("/", str(LIBRARY_ROOT), "library"):
-            p = LIBRARY_ROOT
-        elif s.startswith(str(LIBRARY_ROOT) + "/"):
-            rel = s[len(str(LIBRARY_ROOT)):].strip("/")
-            p = LIBRARY_ROOT / rel
-        elif s.startswith("library/"):
-            rel = s[len("library/"):].strip("/")
-            p = LIBRARY_ROOT / rel
+        if s in ("/", root_s, root_name):
+            norm = root_s
+        elif s.startswith(root_s + "/"):
+            norm = posixpath.normpath(s)
+        elif s.startswith(root_name + "/"):
+            norm = posixpath.normpath(f"{root_s}/{s[len(root_name) + 1:]}")
         else:
-            rel = s.strip("/")
-            p = LIBRARY_ROOT / rel
+            norm = posixpath.normpath(f"{root_s}/{s.lstrip('/')}")
+        if norm != root_s and not norm.startswith(root_s + "/"):
+            continue
+        rel = norm[len(root_s):].lstrip("/")
+        p = LIBRARY_ROOT / rel if rel else LIBRARY_ROOT
         if not str(p):
             continue
         if p not in roots:
@@ -1979,11 +1990,12 @@ _MANUAL_RUN      = _os.environ.get("MEDIAREDUCER_MANUAL", "") == "1"
 
 def _normalize_library_path(value):
     """
-    Normalize one Movie-Library-Paths entry to an absolute path under the
-    library root. Accepts bare names ("Movies"), root-relative, already-absolute,
-    and root selectors ("/" or the root). Returns None only for blanks.
+    Normalize one Movie-Library-Paths entry to an absolute path strictly under
+    the library root. Accepts bare names ("Movies"), root-relative,
+    already-absolute, and root selectors ("/" or the root). Returns None for
+    blanks or any '..' traversal that escapes the library root.
     """
-    root = str(LIBRARY_ROOT)
+    root = posixpath.normpath(str(LIBRARY_ROOT).replace("\\", "/"))
     root_name = root.rsplit("/", 1)[-1] or "library"
     raw = str(value or "").strip().replace("\\", "/")
     if not raw:
@@ -1991,17 +2003,26 @@ def _normalize_library_path(value):
     if raw in ("/", root, root_name):
         return root
     if raw.startswith(root + "/"):
-        suffix = raw[len(root) + 1:]
+        candidate = posixpath.normpath(raw)
     elif raw.startswith(root_name + "/"):
-        suffix = raw[len(root_name) + 1:]
+        candidate = posixpath.normpath(f"{root}/{raw[len(root_name) + 1:]}")
     elif raw.startswith("/"):
-        # Unknown absolute path outside the library root. Its root can't be
-        # inferred, so keep only the library folder name -> root/<name>.
-        suffix = raw.rstrip("/").split("/")[-1]
+        # Unknown absolute path outside the library root: normalize first so
+        # trailing '..' cannot smuggle a traversal, then keep only the leaf.
+        norm_foreign = posixpath.normpath(raw)
+        if norm_foreign in ("/", ".", ".."):
+            return None
+        leaf = norm_foreign.rsplit("/", 1)[-1]
+        if not leaf or leaf in (".", ".."):
+            return None
+        candidate = posixpath.normpath(f"{root}/{leaf}")
     else:
-        suffix = raw.lstrip("/")
-    suffix = suffix.strip("/")
-    return f"{root}/{suffix}" if suffix else None
+        candidate = posixpath.normpath(f"{root}/{raw.lstrip('/')}")
+    if candidate == root:
+        return root
+    if not candidate.startswith(root + "/"):
+        return None
+    return candidate
 
 
 def _monitor_dirs_from_config(cfg):
@@ -2759,9 +2780,13 @@ def _write_imdb_tsv(tsv_data: bytes) -> None:
     """Atomic tmp+replace write — a mid-write kill must never leave a
     truncated TSV behind, because a short-but-parseable dataset silently
     scores the missing titles as unrated and skews deletion order."""
-    tmp = IMDB_RATINGS_PATH.with_name(IMDB_RATINGS_PATH.name + ".tmp")
-    tmp.write_bytes(tsv_data)
-    tmp.replace(IMDB_RATINGS_PATH)
+    tmp = IMDB_RATINGS_PATH.with_name(
+        f"{IMDB_RATINGS_PATH.name}.{_os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(tsv_data)
+        tmp.replace(IMDB_RATINGS_PATH)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _abort_imdb_ratings(message, *, error_code="imdb_ratings_unavailable"):
