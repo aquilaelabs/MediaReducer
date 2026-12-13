@@ -13,7 +13,9 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: publish-${{ github.ref }}
+  # Serialize release publishes across tags so concurrent tag pushes never
+  # race on floating :latest / :major / :minor pointers.
+  group: publish-release
   cancel-in-progress: false
 
 permissions:

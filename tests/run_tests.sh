@@ -13,22 +13,36 @@
 #   PW_CHROMIUM        explicit chromium executable for playwright
 #   MR_E2E_PORT        base app port for the opt-in tiers (default 5057; +1/+2 used)
 set -u
+MODE="${1:-}"
+if [[ $# -gt 1 ]] || [[ -n "$MODE" && "$MODE" != "--integration" && "$MODE" != "--e2e" ]]; then
+  echo "Usage: $0 [--integration | --e2e]" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 REPO="$PWD"
 TMP="$(mktemp -d /tmp/mediareducer-tests.XXXXXX)"
 pass=0; fail=0; failed_names=()
+SPAWNED_PIDS=()
+CONFIG_CANARY=""
 # Keep the logs when something failed. The failure line prints a path into $TMP,
 # and deleting it unconditionally meant that path was always already gone by the
 # time anyone looked, which is exactly when the log matters (an intermittent
 # failure leaves nothing else to go on).
 cleanup() {
+  if [[ ${#SPAWNED_PIDS[@]} -gt 0 ]]; then
+    kill "${SPAWNED_PIDS[@]}" 2>/dev/null
+  fi
   kill $(jobs -p) 2>/dev/null
+  # Only remove /config if this script is what created the canary.
+  [[ -n "${CONFIG_CANARY:-}" ]] && rm -rf /config
   if [[ ${fail:-0} -gt 0 ]]; then
     echo "logs kept in $TMP"
   else
     rm -rf "$TMP"
   fi
 }
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 run() {
   local name="$1"; shift
@@ -94,8 +108,11 @@ if [[ "$(_config_files)" != "$CONFIG_BEFORE" ]]; then
   diff <(echo "$CONFIG_BEFORE") <(_config_files) | grep -E '^[<>]' | head -10 | sed 's/^/       /'
   fail=$((fail+1)); failed_names+=("hermetic_output_dir")
 fi
-# Only remove /config if this script is what created it.
-[[ -n "$CONFIG_CANARY" ]] && rm -rf /config
+# Only remove /config if this script is what created it (cleanup also guards early exit).
+if [[ -n "$CONFIG_CANARY" ]]; then
+  rm -rf /config
+  CONFIG_CANARY=""
+fi
 
 # ── Scoring parity: engine vs the Score Explorer's JS mirror ──
 run parity_gen python3 tests/parity/gen_py_scores.py "$TMP/parity"
@@ -119,9 +136,25 @@ run tiegroup_parity node tests/parity/tiegroup_parity.cjs "$TMP/parity/py_tiegro
 #                   required for parity).
 #   --e2e         : everything --integration does, PLUS the browser page tests
 #                   (needs playwright + chromium; see the env vars above).
-MODE="${1:-}"
 if [[ "$MODE" == "--integration" || "$MODE" == "--e2e" ]]; then
   export NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+
+  wait_port() { # <pid> <port> <label>
+    local pid="$1" port="$2" label="$3"
+    for _ in $(seq 1 40); do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        echo "ERROR: $label exited before listening on 127.0.0.1:$port" >&2
+        return 1
+      fi
+      if python3 -c "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 0.2); s.close()" "$port" 2>/dev/null; then
+        return 0
+      fi
+      sleep 0.25
+    done
+    echo "ERROR: timed out waiting for $label on 127.0.0.1:$port" >&2
+    kill "$pid" 2>/dev/null
+    return 1
+  }
 
   # Boot an app instance against a fixture config on a port; wait for health.
   boot_app() { # <config> <library> <port>  -> echoes the app PID (only)
@@ -147,7 +180,7 @@ sys.path.insert(0, "$REPO")
 import app
 app.app.run(host="127.0.0.1", port=int(os.environ["MEDIAREDUCER_PORT"]))
 PY
-    local pid=$! url="http://127.0.0.1:$3" body
+    local pid=$! url="http://127.0.0.1:$3" body ready=0
     for _ in $(seq 1 60); do
       # A dead process never answers. Say so rather than timing out silently.
       if ! kill -0 "$pid" 2>/dev/null; then
@@ -162,17 +195,28 @@ PY
       # run pipeline failing rather than as the race it is.
       body="$(curl -sf "$url/api/status" 2>/dev/null)" || body=""
       if [[ -n "$body" ]] && ! grep -q '"summary_active": *true' <<<"$body"; then
+        ready=1
         break
       fi
       sleep 0.5
     done
+    if [[ "$ready" -ne 1 ]]; then
+      echo "ERROR: timed out waiting for app at $url to become ready:" >&2
+      tail -10 "$TMP/app-$3.log" >&2
+      kill "$pid" 2>/dev/null
+      return 1
+    fi
     echo "$pid"
   }
 
   PORT="${MR_E2E_PORT:-5057}"
   # Shared mocks: Tautulli (Plex source) and Jellyfin serve the SAME library.
   python3 tests/mocks/mock_tautulli.py 8765 & MOCK_PID=$!
+  SPAWNED_PIDS+=("$MOCK_PID")
   python3 tests/mocks/mock_jellyfin.py 8767 & JF_MOCK_PID=$!
+  SPAWNED_PIDS+=("$JF_MOCK_PID")
+  wait_port "$MOCK_PID" 8765 "mock_tautulli" || exit 1
+  wait_port "$JF_MOCK_PID" 8767 "mock_jellyfin" || exit 1
 
   # ── Full run pipeline under each server profile (fetch, no browser) ──
   # Plex runs a second Simulate to prove the metadata-cache-reuse path; Jellyfin
@@ -183,20 +227,28 @@ PY
   export MEDIAREDUCER_CONFIG="$TMP/e2e/config/config.json"
   export MR_BASE_URL="http://127.0.0.1:$PORT"
   APP_PID="$(boot_app "$MEDIAREDUCER_CONFIG" "$TMP/e2e/library" "$PORT")" || exit 1
+  SPAWNED_PIDS+=("$APP_PID")
   run e2e_fullrun_plex node tests/e2e/e2e_fullrun.mjs
-  # The CLI (cli.py) drives the SAME running service over HTTP — smoke it against
-  # this booted app (after the fullrun, so its config edits don't perturb the run).
-  MR_BASE_URL="http://127.0.0.1:$PORT" run cli_smoke python3 tests/e2e/cli_smoke.py
+  # The CLI (cli.py) drives its own isolated app instance so its config writes
+  # never mutate the shared Plex fixture used by the browser page tests.
+  python3 tests/fixtures/make_fixtures.py "$TMP/e2e-cli" plex >/dev/null
+  CLI_PORT=$((PORT+34))
+  CLI_APP_PID="$(boot_app "$TMP/e2e-cli/config/config.json" "$TMP/e2e-cli/library" "$CLI_PORT")" || exit 1
+  SPAWNED_PIDS+=("$CLI_APP_PID")
+  MR_BASE_URL="http://127.0.0.1:$CLI_PORT" run cli_smoke python3 tests/e2e/cli_smoke.py
+  kill "$CLI_APP_PID" 2>/dev/null
 
   python3 tests/fixtures/make_fixtures.py "$TMP/e2e-jf" jellyfin >/dev/null
   JF_PORT=$((PORT+1))
   JF_APP_PID="$(boot_app "$TMP/e2e-jf/config/config.json" "$TMP/e2e-jf/library" "$JF_PORT")" || exit 1
+  SPAWNED_PIDS+=("$JF_APP_PID")
   MR_BASE_URL="http://127.0.0.1:$JF_PORT" MR_E2E_SECOND_RUN=0 \
     run e2e_fullrun_jellyfin node tests/e2e/e2e_fullrun.mjs
 
   python3 tests/fixtures/make_fixtures.py "$TMP/e2e-both" both >/dev/null
   BOTH_PORT=$((PORT+2))
   BOTH_APP_PID="$(boot_app "$TMP/e2e-both/config/config.json" "$TMP/e2e-both/library" "$BOTH_PORT")" || exit 1
+  SPAWNED_PIDS+=("$BOTH_APP_PID")
   MR_BASE_URL="http://127.0.0.1:$BOTH_PORT" MR_E2E_SECOND_RUN=0 \
     run e2e_fullrun_both node tests/e2e/e2e_fullrun.mjs
 
@@ -248,6 +300,7 @@ PY
       # an "unsafe port" (net::ERR_UNSAFE_PORT). Keep clear of reserved ports.
       DBG_PORT=$((PORT+33))
       DBG_APP_PID="$(boot_app "$DBG_CFG" "$TMP/e2e/library" "$DBG_PORT")" || exit 1
+      SPAWNED_PIDS+=("$DBG_APP_PID")
       MR_BASE_URL="http://127.0.0.1:$DBG_PORT" run e2e_debuglive_btn node tests/e2e/e2e_debuglive_btn.mjs
       kill "$DBG_APP_PID" 2>/dev/null
       # Countdown wording: drives _updateCountdown through every mode in the
@@ -270,14 +323,14 @@ PY
       # Page transitions: navigates between the real tabs, so it needs every
       # page served but no particular data.
       MR_BASE_URL="http://127.0.0.1:$PORT" run e2e_nav_transition node tests/e2e/e2e_nav_transition.mjs
-
-      # Scenario suite: whole libraries built on disk, driven through real
-      # Simulate/Cleanup runs against their own app and mock on their own ports.
-      # Fixed scenarios, not random, so every push covers the same ground.
-      MR_SCENARIO_PORT=$((PORT+40)) run scenarios python3 tests/scenarios/run.py "$TMP/scenarios"
     else
       echo "SKIP browser tests — playwright not installed (set PLAYWRIGHT_MODULE, or run: npm i playwright)"
     fi
+
+    # Scenario suite (pure Python — does not require Playwright): whole
+    # libraries built on disk, driven through real Simulate/Cleanup runs
+    # against their own app and mock on their own ports.
+    MR_SCENARIO_PORT=$((PORT+40)) run scenarios python3 tests/scenarios/run.py "$TMP/scenarios"
   fi
 
   kill "$APP_PID" "$JF_APP_PID" "$BOTH_APP_PID" "$MOCK_PID" "$JF_MOCK_PID" 2>/dev/null
