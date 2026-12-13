@@ -154,6 +154,18 @@ function _sectionLockReason(section) {
   return '';
 }
 
+// Per-button in-flight guards (B88): background 4s status polls call
+// _applyConfigRuntimeLocks() / availability helpers and must never strip
+// btn-busy or re-enable a button whose async request is still in flight.
+let _autoDetectInFlight = false;
+let _configCheckInFlight = false;
+let _imdbDownloadInFlight = false;
+let _cacheClearInFlight = false;
+let _clearLogsInFlight = false;
+let _notifyTestInFlight = false;
+let _resetDelaysInFlight = false;
+const _scanCollectionsInFlight = { plex: false, jellyfin: false };
+
 function _applyConnectionAvailability() {
   const reason = _sectionLockReason('connections');
   const locked = !!reason;
@@ -162,8 +174,11 @@ function _applyConnectionAvailability() {
   ['USE_PLEX', 'USE_JELLYFIN', 'btn-auto-detect-connections', 'btn-config-check'].forEach(id => {
     const el = document.getElementById(id);
     if (!el) return;
-    el.disabled = locked;
-    el.setAttribute('aria-disabled', locked ? 'true' : 'false');
+    const inFlight = (id === 'btn-auto-detect-connections' && _autoDetectInFlight)
+      || (id === 'btn-config-check' && _configCheckInFlight);
+    const dis = locked || inFlight;
+    el.disabled = dis;
+    el.setAttribute('aria-disabled', dis ? 'true' : 'false');
   });
   CONNECTION_OVERRIDE_FIELDS.forEach(name => {
     const input = document.getElementById(name);
@@ -191,12 +206,14 @@ function _applyMoviePathAvailability() {
   const plexOk = enabled && _savedPlexApiConnected();
   const jellyfinOk = enabled && _savedJellyfinApiConnected();
   document.querySelectorAll('#plex-protect-group input, #plex-protect-group button').forEach(el => {
-    el.disabled = !plexOk;
-    el.setAttribute('aria-disabled', plexOk ? 'false' : 'true');
+    const dis = !plexOk || (el.id === 'btn-scan-plex' && _scanCollectionsInFlight.plex);
+    el.disabled = dis;
+    el.setAttribute('aria-disabled', dis ? 'true' : 'false');
   });
   document.querySelectorAll('#jellyfin-protect-group input, #jellyfin-protect-group button').forEach(el => {
-    el.disabled = !jellyfinOk;
-    el.setAttribute('aria-disabled', jellyfinOk ? 'false' : 'true');
+    const dis = !jellyfinOk || (el.id === 'btn-scan-jellyfin' && _scanCollectionsInFlight.jellyfin);
+    el.disabled = dis;
+    el.setAttribute('aria-disabled', dis ? 'true' : 'false');
   });
   const radarrReady = !!_savedConfigHealth?.radarr_connected;
   const sectionToggle = document.getElementById('section-enabled');
@@ -212,7 +229,10 @@ function _applyAdvancedActionAvailability() {
     const el = document.getElementById(id);
     if (!el) return;
     el.dataset.runtimeLocked = locked ? '1' : '0';
-    if (locked) {
+    const inFlight = (id === 'btn-clear-cache' && _cacheClearInFlight)
+      || (id === 'btn-clear-logs' && _clearLogsInFlight)
+      || (id === 'btn-imdb-download' && _imdbDownloadInFlight);
+    if (locked || inFlight) {
       el.disabled = true;
       el.classList.add('disabled');
       el.setAttribute('aria-disabled', 'true');
@@ -255,6 +275,7 @@ function _applyConfigRuntimeLocks() {
   if (locked) _applyRunLockToSections(true);
   _applyForceStopAvailability();
   _applyResetAvailability();
+  _syncDebugModeLock();
 }
 
 function _applyRunLockToSections(locked) {
@@ -350,11 +371,13 @@ async function autoDetectConnections({ overwrite = true, quiet = false } = {}) {
   const btn = document.getElementById('btn-auto-detect-connections');
   const status = document.getElementById('auto-detect-status');
   const lockReason = _sectionLockReason('connections');
+  if (_autoDetectInFlight) return false;
   if (lockReason) {
     _applyConfigRuntimeLocks();
     if (!quiet) showToast(lockReason, 'warning');
     return false;
   }
+  _autoDetectInFlight = true;
   if (btn) { btn.disabled = true; btn.classList.add('btn-busy'); btn.textContent = 'Detecting…'; }
   if (status && !quiet) status.textContent = 'Detecting…';
   try {
@@ -381,6 +404,7 @@ async function autoDetectConnections({ overwrite = true, quiet = false } = {}) {
     if (!quiet) showToast('Auto Detect failed: ' + e.message, 'danger');
     return false;
   } finally {
+    _autoDetectInFlight = false;
     if (btn) { btn.disabled = !!_sectionLockReason('connections'); btn.classList.remove('btn-busy'); btn.textContent = 'Auto Detect API Keys'; }
   }
 }
@@ -675,7 +699,7 @@ function _canonicalConfig(cfg) {
     REDLINE_GB: _numOrNull(cfg.REDLINE_GB),
     REDLINE_ONLY_MODE: !!cfg.REDLINE_ONLY_MODE,
     MAX_LIBRARY_GB: _positiveNumOrNull(cfg.MAX_LIBRARY_GB),
-    DELETE_DELAY_DAYS: _numOrNull(cfg.DELETE_DELAY_DAYS) ?? 0,
+    DELETE_DELAY_DAYS: (_numOrNull(cfg.DELETE_DELAY_DAYS) || 1),
     MAX_HEADROOM_PCT: _numOrNull(cfg.MAX_HEADROOM_PCT),
     OUTPUT_DIR: _str(cfg.OUTPUT_DIR),
     CHECK_PATH: LIBRARY_ROOT,
@@ -924,7 +948,7 @@ function _applySpaceThresholdLock() {
   // holds an unsaved edit the button waits for Save or Revert to settle it.
   _setDisabled('btn-reset-delays',
                delayRetired || _simulateRequired || !(_markedClockedCount > 0)
-               || _delayValueEdited());
+               || _delayValueEdited() || _resetDelaysInFlight);
   _updateRedlineOnlyUI();
   _applySpaceThresholdAvailability();
 }
@@ -1197,7 +1221,7 @@ function populateForm(cfg) {
   sv('MAX_LIBRARY_GB', hasCap ? cfg.MAX_LIBRARY_GB : (cfg._MAX_LIBRARY_GB_LAST ?? ''));
   _capValidationArmed = false;
 
-  sv('DELETE_DELAY_DAYS', cfg.DELETE_DELAY_DAYS ?? 0);
+  sv('DELETE_DELAY_DAYS', (Number(cfg.DELETE_DELAY_DAYS) >= 1 ? cfg.DELETE_DELAY_DAYS : 1));
   _deleteDelayValidationArmed = false;
   validateDeleteDelay();
 
@@ -1233,6 +1257,7 @@ function populateForm(cfg) {
   sv('LOG_RETENTION_DAYS', cfg.LOG_RETENTION_DAYS ?? 30);
   sc('KEEP_INTERRUPTED_LOGS', cfg.KEEP_INTERRUPTED_LOGS);
   sc('DEBUG_MODE', cfg.DEBUG_MODE);
+  _syncDebugModeLock();
   sv('TIME_ZONE', cfg.TIME_ZONE || 'auto');
   sv('DISPLAY_TIME_FORMAT', cfg.DISPLAY_TIME_FORMAT || '12h');
   sv('DAILY_RUN_TIME', cfg.DAILY_RUN_TIME || '00:00');
@@ -1982,6 +2007,7 @@ function _updateRunModeAvailability() {
       _syncDirtyState();
     }
   }
+  _syncDebugModeLock();
 }
 
 
@@ -2383,7 +2409,7 @@ function _applyConfigHealth(d) {
     document.getElementById(`mount-card-${name}`)?.classList.add('mount-card-problem');
   });
 
-  const overrideHighlightNames = new Set(['TAUTULLI_URL', 'TAUTULLI_API_KEY', 'PLEX_URL', 'PLEX_TOKEN', 'JELLYFIN_URL', 'JELLYFIN_API_KEY', 'RADARR_URL', 'RADARR_API_KEY']);
+  const overrideHighlightNames = new Set(['TAUTULLI_URL', 'TAUTULLI_API_KEY', 'PLEX_URL', 'PLEX_TOKEN', 'JELLYFIN_URL', 'JELLYFIN_API_KEY', 'RADARR_URL', 'RADARR_API_KEY', 'SONARR_URL', 'SONARR_API_KEY']);
   if ([...(d.highlights || [])].some(name => overrideHighlightNames.has(name))) {
     const details = document.getElementById('manual-overrides');
     if (details) details.open = true;
@@ -2403,11 +2429,13 @@ function _applyConfigHealth(d) {
 async function checkConfigErrors() {
   const btn = document.getElementById('btn-config-check');
   const lockReason = _sectionLockReason('connections');
+  if (_configCheckInFlight) return;
   if (lockReason) {
     _applyConfigRuntimeLocks();
     showToast(lockReason, 'warning');
     return;
   }
+  _configCheckInFlight = true;
   if (btn) { btn.disabled = true; btn.classList.add('btn-busy'); btn.textContent = 'Checking…'; }
   try {
     const r = await fetch('/api/config/check', {
@@ -2426,6 +2454,7 @@ async function checkConfigErrors() {
   } catch (e) {
     _applyConfigHealth({ transient: true, severity: 'error', summary: 'Could not run connection check.', errors: ['Could not reach MediaReducer to run the check — try again. (' + String(e && e.message || e) + ')'], warnings: [], highlights: [], mount_highlights: [], invalid_config: (_lastConfigHealth && _lastConfigHealth.invalid_config) || [] });
   } finally {
+    _configCheckInFlight = false;
     if (btn) { btn.disabled = !!_sectionLockReason('connections'); btn.classList.remove('btn-busy'); btn.textContent = 'Check for Errors'; }
   }
 }
@@ -2541,11 +2570,13 @@ function _fetchCollections() {
 async function scanCollections(server) {
   const statusEl = document.getElementById(server + '-collections-status');
   const btn = document.getElementById('btn-scan-' + server);
+  if (_scanCollectionsInFlight[server]) return;
   const lockReason = _sectionLockReason('paths');
   if (lockReason) {
     if (statusEl) { statusEl.textContent = lockReason; statusEl.style.color = 'var(--text-muted)'; }
     return;
   }
+  _scanCollectionsInFlight[server] = true;
   if (btn) { btn.disabled = true; btn.classList.add('btn-busy'); }
   if (statusEl) { statusEl.textContent = 'Scanning…'; statusEl.style.color = 'var(--text-muted)'; }
   try {
@@ -2573,7 +2604,9 @@ async function scanCollections(server) {
   } catch (e) {
     if (statusEl) { statusEl.textContent = 'Scan failed.'; statusEl.style.color = 'var(--text-danger)'; }
   } finally {
-    if (btn) { btn.disabled = !!_sectionLockReason('paths'); btn.classList.remove('btn-busy'); }
+    _scanCollectionsInFlight[server] = false;
+    if (btn) { btn.classList.remove('btn-busy'); }
+    _applyMoviePathAvailability();
     renderCollectionList(server);
   }
 }
@@ -2793,21 +2826,7 @@ function initCollections(cfg) {
   renderCollectionList('jellyfin');
 }
 
-// ── Reset to first-time setup (two-click confirm, then redirect) ──────────────
-let _resetArmed = false;
-function _disarmReset() {
-  _resetArmed = false;
-  const btn = document.getElementById('btn-reset-all');
-  if (btn) btn.classList.remove('btn-busy');
-  const status = document.getElementById('reset-status');
-  if (btn) {
-    _morphButtonText(btn, 'Reset to first-time setup');
-  }
-  if (status) { status.textContent = ''; status.style.color = 'var(--text-muted)'; }
-}
-function _isResetConfirmTarget(target) {
-  return !!target?.closest?.('#btn-reset-all');
-}
+// ── Reset to first-time setup (prConfirm dialog, then redirect — B17) ─────────
 // A reset waits for a storage refresh to finish and then REFUSES rather than
 // half-resetting: the summary's engine subprocess merges into the cache as it
 // exits, so a wipe underneath it rebuilds the store moments later and leaves
@@ -2840,10 +2859,6 @@ function _applyResetAvailability() {
       el.title = '';
     }
   });
-  // Armed and then ghosted would leave "Are you sure?" sitting on a dead
-  // button, and fire on the next click once the refresh cleared — a confirm
-  // the user gave to a different question.
-  if (busy && _resetArmed) _disarmReset();
   const statusEl = document.getElementById('reset-status');
   if (statusEl && !document.getElementById('btn-reset-all')?.classList.contains('btn-busy')) {
     if (busy) {
@@ -2855,13 +2870,6 @@ function _applyResetAvailability() {
     }
   }
 }
-document.addEventListener('click', (ev) => {
-  if (!_resetArmed) return;
-  if (_isResetConfirmTarget(ev.target)) return;
-  _disarmReset();
-  ev.preventDefault();
-  ev.stopPropagation();
-}, true);
 // Only useful while a run is active — the rest of the time it says so rather
 // than sitting there as a live-looking button with nothing to stop.
 function _applyForceStopAvailability() {
@@ -2918,21 +2926,27 @@ async function onForceStopClick() {
 async function onResetClick() {
   const btn = document.getElementById('btn-reset-all');
   const status = document.getElementById('reset-status');
-  if (!_resetArmed) {
-    _resetArmed = true;
-    if (btn) {
-      _morphButtonText(btn, 'Are you sure?', { noShrink: true });
-    }
-    if (status) {
-      status.textContent = _configActivityLocked()
-        ? 'Click again to cancel the active run and reset.'
-        : 'Click again to reset.';
-      status.style.color = 'var(--text-muted)';
-    }
+  if (!btn || btn.disabled || btn.classList.contains('btn-busy') || _configSummaryActive) return;
+  // B17: Use prConfirm instead of a zero-delay two-click arm so an accidental
+  // double-click cannot immediately wipe settings, cache, and the snapshot.
+  const answer = await prConfirm({
+    title: 'Reset MediaReducer to first-time setup?',
+    body: [
+      { text: 'All settings, the metadata cache, and the library snapshot will be wiped.', warn: true },
+      'Deletion history and archived run logs are kept.'
+      + (_configActivityLocked() ? ' The active run will be cancelled.' : ''),
+    ],
+    confirmText: 'Reset everything',
+  });
+  if (answer !== 'confirm') return;
+  if (_configSummaryActive) {
+    _applyResetAvailability();
+    showToast('A storage refresh is finishing — reset is available in a moment.', 'warning');
     return;
   }
-  _resetArmed = false;
-  if (btn) { btn.disabled = true; btn.classList.add('btn-busy'); _morphButtonText(btn, 'Resetting…'); }
+  btn.disabled = true;
+  btn.classList.add('btn-busy');
+  _morphButtonText(btn, 'Resetting…');
   if (status) { status.textContent = ''; status.style.color = 'var(--text-muted)'; }
   try {
     const d = await fetch('/api/config/reset', { method: 'POST' }).then(r => r.json());
@@ -2940,20 +2954,22 @@ async function onResetClick() {
       if (status) { status.textContent = 'Done — returning to setup…'; }
       window.location.href = '/';
     } else {
-      if (btn) { btn.disabled = false; }
-      _disarmReset();
+      btn.classList.remove('btn-busy');
+      _morphButtonText(btn, 'Reset to first-time setup');
+      _applyResetAvailability();
       if (status) { status.textContent = (d && d.message) || 'Reset failed.'; status.style.color = 'var(--text-danger)'; }
     }
   } catch (e) {
-    if (btn) { btn.disabled = false; }
-    _disarmReset();
+    btn.classList.remove('btn-busy');
+    _morphButtonText(btn, 'Reset to first-time setup');
+    _applyResetAvailability();
     if (status) { status.textContent = 'Reset failed.'; status.style.color = 'var(--text-danger)'; }
   }
 }
 // ── Clear archived run logs ─────────────────────────────────────────────────
 async function onClearLogsClick() {
   const btn = document.getElementById('btn-clear-logs');
-  if (!btn || btn.disabled) return;
+  if (!btn || btn.disabled || _clearLogsInFlight) return;
   if (_configActivityLocked()) {
     showToast('A run is active. Try again when it finishes.', 'warning');
     return;
@@ -2962,6 +2978,7 @@ async function onClearLogsClick() {
     showToast(_filesystemBlockingText(), 'warning');
     return;
   }
+  _clearLogsInFlight = true;
   btn.disabled = true;
   btn.classList.add('btn-busy');
   btn.textContent = 'Clearing…';
@@ -2973,6 +2990,7 @@ async function onClearLogsClick() {
   } catch (e) {
     showToast('Clear logs failed: ' + e.message, 'danger');
   } finally {
+    _clearLogsInFlight = false;
     btn.disabled = false;
     btn.classList.remove('btn-busy');
     btn.textContent = 'Clear logs';
@@ -2991,7 +3009,12 @@ async function refreshArchivedLogsStatus() {
         : (!_filesystemReady() ? _filesystemBlockingText() : (d.label || 'No archived logs.'));
     }
     if (btn) {
-      btn.disabled = !!d.empty || _configActivityLocked() || !_filesystemReady();
+      if (_clearLogsInFlight) {
+        btn.disabled = true;
+        btn.classList.add('btn-busy');
+      } else {
+        btn.disabled = !!d.empty || _configActivityLocked() || !_filesystemReady();
+      }
     }
   } catch (e) {
     // A failed status fetch is not knowledge — don't state a confident wrong
@@ -3617,7 +3640,11 @@ async function saveConfig() {
     });
     const d = await r.json();
     if (d.ok) {
-      const savedConfig = d.config || getFormConfig();
+      // B90: Capture the live form BEFORE mutating _savedConfig / _savedConfigHealth
+      // so saving the first monitored dir or fixing a connection doesn't change
+      // getFormConfig()'s threshold readout and falsely flag the form dirty.
+      const nowForm = getFormConfig();
+      const savedConfig = d.config || nowForm;
       _savedConfig = savedConfig;  // Revert now reflects the newly saved state, including backend safety changes.
       // The save's own verdicts on the config it just wrote — applied here so
       // every control is exact the moment the save returns rather than up to
@@ -3636,7 +3663,6 @@ async function saveConfig() {
       // silently discard anything typed during that window — keep the user's
       // newer edits and repopulate only the untouched fields with the
       // server-normalized values.
-      const nowForm = getFormConfig();
       const cNow = _canonicalConfig(nowForm);
       const cSubmitted = _canonicalConfig(cfg);
       const editedKeys = Object.keys(cNow).filter(
@@ -3751,6 +3777,13 @@ function _applyImdbDownloadButtonState() {
   const btn = document.getElementById('btn-imdb-download');
   const statusEl = document.getElementById('imdb-download-status');
   if (!btn) return;
+  if (_imdbDownloadInFlight) {
+    btn.disabled = true;
+    btn.classList.add('btn-busy', 'disabled');
+    btn.setAttribute('aria-disabled', 'true');
+    btn.textContent = 'Downloading…';
+    return;
+  }
 
   const status = _imdbDownloadStatus || {};
   const urlDirty = _imdbUrlDirty();
@@ -3800,12 +3833,13 @@ async function refreshImdbDownloadStatus() {
 
 async function forceDownloadImdbRatings() {
   const btn = document.getElementById('btn-imdb-download');
-  if (!btn || btn.disabled) return;
+  if (!btn || btn.disabled || _imdbDownloadInFlight) return;
   if (!_filesystemReady()) {
     showToast(_filesystemBlockingText(), 'warning');
     return;
   }
 
+  _imdbDownloadInFlight = true;
   btn.disabled = true;
   btn.classList.add('btn-busy');
   btn.textContent = 'Downloading…';
@@ -3819,6 +3853,7 @@ async function forceDownloadImdbRatings() {
   } catch (e) {
     showToast('IMDb download failed: ' + e.message, 'danger');
   } finally {
+    _imdbDownloadInFlight = false;
     await refreshImdbDownloadStatus();
   }
 }
@@ -3827,6 +3862,13 @@ function _applyClearCacheButtonState() {
   const btn = document.getElementById('btn-clear-cache');
   const statusEl = document.getElementById('cache-clear-status');
   if (!btn) return;
+  if (_cacheClearInFlight) {
+    btn.disabled = true;
+    btn.classList.add('btn-busy', 'disabled');
+    btn.setAttribute('aria-disabled', 'true');
+    btn.textContent = 'Clearing…';
+    return;
+  }
 
   const status = _cacheClearStatus || {};
   const runtimeLocked = _configActivityLocked() || !_filesystemReady();
@@ -3863,12 +3905,13 @@ async function refreshCacheClearStatus() {
 
 async function clearCache() {
   const btn = document.getElementById('btn-clear-cache');
-  if (!btn || btn.disabled) return;
+  if (!btn || btn.disabled || _cacheClearInFlight) return;
   if (!_filesystemReady()) {
     showToast(_filesystemBlockingText(), 'warning');
     return;
   }
 
+  _cacheClearInFlight = true;
   btn.disabled = true;
   btn.classList.add('btn-busy');
   btn.textContent = 'Clearing…';
@@ -3885,6 +3928,7 @@ async function clearCache() {
   } catch (e) {
     showToast('Cache clear failed: ' + e.message, 'danger');
   } finally {
+    _cacheClearInFlight = false;
     await refreshCacheClearStatus();
   }
 }
@@ -3910,6 +3954,7 @@ function _delayValueEdited() {
 // delete date becomes today + the saved delay. The server refuses while a
 // run/reconcile owns the queue.
 async function resetMarkDelays() {
+  if (_resetDelaysInFlight) return;
   if (_configActivityLocked()) {
     showToast('A run is active. Try again when it finishes.', 'warning');
     return;
@@ -3919,6 +3964,7 @@ async function resetMarkDelays() {
     return;
   }
   const btn = document.getElementById('btn-reset-delays');
+  _resetDelaysInFlight = true;
   if (btn) btn.disabled = true;
   try {
     const r = await fetch('/api/queue/reset-delays', {
@@ -3935,6 +3981,7 @@ async function resetMarkDelays() {
   } catch (e) {
     showToast('Could not reach the server.', 'danger');
   } finally {
+    _resetDelaysInFlight = false;
     if (btn) btn.disabled = false;
     _applyConfigRuntimeLocks();   // restore the real disabled state
   }
@@ -3962,6 +4009,10 @@ function _applyNotifyButtonState() {
   const apply = (id, reason) => {
     const el = document.getElementById(id);
     if (!el) return;
+    if (id === 'btn-notify-test' && _notifyTestInFlight) {
+      el.disabled = true;
+      return;
+    }
     const block = locked ? 'A run is active. Try again when it finishes.' : (reason || '');
     el.disabled = !!block;
     el.title = block || el.dataset.enabledTitle || '';
@@ -3973,6 +4024,7 @@ function _applyNotifyButtonState() {
 // Deliver a test alert to the SAVED notification settings — the same ones the
 // button's own availability was judged on.
 async function testNotify() {
+  if (_notifyTestInFlight) return;
   if (_configActivityLocked()) {
     showToast('A run is active. Try again when it finishes.', 'warning');
     return;
@@ -3980,6 +4032,7 @@ async function testNotify() {
   const btn = document.getElementById('btn-notify-test');
   const out = document.getElementById('notify-test-result');
   if (!btn || !out) return;
+  _notifyTestInFlight = true;
   btn.disabled = true;
   out.className = 'form-text';
   out.textContent = 'Sending…';
@@ -4005,6 +4058,7 @@ async function testNotify() {
     out.className = 'form-text err';
     out.textContent = '✗ Could not reach the server.';
   } finally {
+    _notifyTestInFlight = false;
     _applyNotifyButtonState();
   }
 }
@@ -4090,24 +4144,26 @@ if (_lastConfigHealth) _applyConfigHealth(_lastConfigHealth);
 
 // Debug mode ⇔ NOT Automatic Cleanup (a no-delete diagnostic state can't run live). Debug
 // mode is only tickable while the scheduler isn't deleting, and it can't be on while Automatic Cleanup
-// is selected. The server validator enforces this too; this is the live UX.
-(function _debugModeRunLock() {
-  // Debug mode ⇔ NOT Automatic Cleanup. The Automatic Cleanup radio's ghosted look and its reason text are
-  // owned by _updateRunModeAvailability (which reads DEBUG_MODE), so the ghost and
-  // the "why" appear on page load, not just after a click. This IIFE handles only
-  // the two-way coupling: dropping an Automatic Cleanup selection when Debug turns on,
-  // and locking the Debug checkbox out while Automatic Cleanup is the selected run mode.
-  const dbg  = document.getElementById('DEBUG_MODE');
+// is selected. Called on every mode/form/run-lock update (B88), not only native change events.
+function _syncDebugModeLock() {
+  const dbg = document.getElementById('DEBUG_MODE');
   const live = document.getElementById('mode-headroom');
   const paused = document.getElementById('mode-paused');
   if (!dbg || !live) return;
+  if (dbg.checked && live.checked) {
+    live.checked = false;
+    if (paused) paused.checked = true;
+  }
+  dbg.disabled = _configActivityLocked() || live.checked;
+  dbg.title = live.checked ? 'Set Scheduler Mode to Monitor Only to enable Debug mode.' : '';
+}
+
+(function _debugModeRunLock() {
+  const dbg  = document.getElementById('DEBUG_MODE');
+  const live = document.getElementById('mode-headroom');
+  if (!dbg || !live) return;
   const sync = () => {
-    if (dbg.checked && live.checked) {
-      live.checked = false;
-      if (paused) paused.checked = true;
-    }
-    dbg.disabled = live.checked;
-    dbg.title = live.checked ? 'Set Scheduler Mode to Monitor Only to enable Debug mode.' : '';
+    _syncDebugModeLock();
     if (typeof _updateRunModeAvailability === 'function') _updateRunModeAvailability();
   };
   dbg.addEventListener('change', sync);

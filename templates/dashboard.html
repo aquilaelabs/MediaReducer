@@ -107,7 +107,7 @@
            the two sit side by side on desktop (row 2 of the metric cards). #}
         <div class="dashboard-library-line" id="target-row-cap">
           <span class="dashboard-mini-value">
-            {% if max_library_gb %}<span>{{ max_library_gb|commafy(0) }}</span> <span class="unit">GB</span>{% else %}Off{% endif %}
+            {% if not thresholds_configured %}Off{% elif max_library_gb %}<span>{{ max_library_gb|commafy(0) }}</span> <span class="unit">GB</span>{% else %}Off{% endif %}
           </span>
           <span class="dashboard-mini-label">Library cap</span>
         </div>
