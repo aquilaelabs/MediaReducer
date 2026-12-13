@@ -2906,7 +2906,7 @@ def _graceful_shutdown(signum, frame):
     if active and (tv_active or (proc is not None and proc.poll() is None)):
         print("Shutdown: stopping the active run cleanly before exit…", flush=True)
         try:
-            stop_script()                       # SIGTERM → engine's graceful path / TV pass stop
+            stop_script()                       # SIGTERM → engine's graceful path / season cleanup stop
         except Exception as e:
             print(f"Shutdown: stop_script failed ({e}); signalling directly.", flush=True)
             _run_stop_requested.set()
@@ -10753,7 +10753,7 @@ def _build_initial_progress_view(p: dict | None, cleanup_state: dict) -> dict:
             "deleted_label": "Deleted",
             "deleted_text": "0",
             "freed_label": "Freed",
-            "freed_text": "0 GB",
+            "freed_text": "0.0 GB",
             "issues": [],
         }
 

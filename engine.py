@@ -9277,7 +9277,7 @@ if __name__ == "__main__":
         # never vanish silently.
         tb = traceback.format_exc()
         try:
-            log(f"ERROR: Unhandled exception in engine:\n{tb.rstrip()}")
+            log(f"ABORT: Unhandled exception in engine:\n{tb.rstrip()}")
         except Exception:
             pass
         try:

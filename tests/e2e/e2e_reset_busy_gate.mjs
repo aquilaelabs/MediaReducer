@@ -112,8 +112,13 @@ check('...and does not claim a storage refresh is the reason',
 
 // ── Confirm modal (B17) & storage refresh starting while modal is open ─────
 await poll({ summary_active: false, run_active: false });
+await p.evaluate(() => {
+  window.__mrConfirmShown = false;
+  document.getElementById('pr-confirm-modal')
+    ?.addEventListener('shown.bs.modal', () => { window.__mrConfirmShown = true; }, { once: true });
+});
 await p.click('#btn-reset-all');
-await p.waitForSelector('#pr-confirm-modal.show', { timeout: 5000 });
+await p.waitForFunction(() => window.__mrConfirmShown === true, { timeout: 5000 });
 const modalOpen = await p.evaluate(() => !!document.querySelector('#pr-confirm-modal.show'));
 check('one click opens the confirmation modal (double-click cannot immediately reset)', modalOpen, { modalOpen });
 await p.keyboard.press('Escape');
