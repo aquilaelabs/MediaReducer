@@ -2696,17 +2696,33 @@ def run_script(mode_override: str | None = None, manual: bool = False,
                 _mark_progress_terminal("stopped", "Run stopped.", force=False)
                 return
 
-            proc = subprocess.Popen(
-                ["python3", "-u", str(SCRIPT_PATH)],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            with _run_lock:
-                _run_process = proc
-                if _run_stop_requested.is_set() and proc.poll() is None:
-                    proc.terminate()
-            returncode = proc.wait()
+            # B19: Capture engine stderr into logs/engine-stderr.log instead of
+            # DEVNULL so even early/import-time crashes leave a traceback on disk.
+            _stderr_fh = None
+            try:
+                _err_dir = logs_dir()
+                _err_dir.mkdir(parents=True, exist_ok=True)
+                _stderr_fh = open(_err_dir / "engine-stderr.log", "a", encoding="utf-8")
+            except OSError:
+                _stderr_fh = None
+            try:
+                proc = subprocess.Popen(
+                    ["python3", "-u", str(SCRIPT_PATH)],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=_stderr_fh if _stderr_fh is not None else subprocess.DEVNULL,
+                )
+                with _run_lock:
+                    _run_process = proc
+                    if _run_stop_requested.is_set() and proc.poll() is None:
+                        proc.terminate()
+                returncode = proc.wait()
+            finally:
+                if _stderr_fh is not None:
+                    try:
+                        _stderr_fh.close()
+                    except OSError:
+                        pass
             stopped = _run_stop_requested.is_set()
             if stopped:
                 _mark_progress_terminal("stopped", "Run stopped.", force=True)
@@ -2883,23 +2899,31 @@ def _graceful_shutdown(signum, frame):
         # A second signal (or an impatient orchestrator); exit now.
         raise SystemExit(0)
     _shutting_down = True
-    proc = _run_process
-    if _run_active and proc is not None and proc.poll() is None:
+    with _run_lock:
+        active = _run_active
+        proc = _run_process
+        tv_active = _tv_pass_active
+    if active and (tv_active or (proc is not None and proc.poll() is None)):
         print("Shutdown: stopping the active run cleanly before exit…", flush=True)
         try:
-            stop_script()                       # SIGTERM → engine's graceful path
+            stop_script()                       # SIGTERM → engine's graceful path / TV pass stop
         except Exception as e:
-            print(f"Shutdown: stop_script failed ({e}); terminating engine directly.", flush=True)
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-        # poll() (not wait()) so we don't race the worker thread's own wait(): the
-        # worker reaps the child and poll() then sees the cached returncode.
+            print(f"Shutdown: stop_script failed ({e}); signalling directly.", flush=True)
+            _run_stop_requested.set()
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        # B20: Wait for BOTH an in-process TV season pass (unlink → deleted.log)
+        # and/or an engine subprocess inside the 8s grace window.
         deadline = time.time() + 8
-        while proc.poll() is None and time.time() < deadline:
-            time.sleep(0.1)
-        print("Shutdown: engine exited; app shutting down.", flush=True)
+        if tv_active:
+            _tv_pass_done.wait(timeout=max(0.0, deadline - time.time()))
+        if proc is not None:
+            while proc.poll() is None and time.time() < deadline:
+                time.sleep(0.1)
+        print("Shutdown: active run exited; app shutting down.", flush=True)
     raise SystemExit(0)
 
 
@@ -10736,6 +10760,7 @@ def config_page():
         monitor_lock_reason=_monitor_mode_lock_reason(cfg),
         notify_preview_reason=_notify_preview_reason(cfg),
         notify_test_reason=_notify_test_reason(cfg),
+        config_revision=_config_revision(cfg, scope="config"),
     )
 
 @app.route("/explorer")
@@ -10748,7 +10773,8 @@ def explorer():
     jellyfin_connected = bool(cfg.get("USE_JELLYFIN")) and bool(health.get("jellyfin_connected"))
     return render_template("deletion_score_explorer.html", config=page_cfg,
                            jellyfin_connected=jellyfin_connected, scoring=SCORING,
-                           run_active=_run_active)
+                           run_active=_run_active,
+                           config_revision=_config_revision(cfg, scope="score"))
 
 
 def _score_page_config(cfg: dict) -> dict:
@@ -11476,6 +11502,14 @@ def api_save_score_config():
 
         with _config_io_lock:
             cfg = load_config()
+            expected_rev = str(request.headers.get("X-Config-Revision") or "").strip()
+            if expected_rev and expected_rev != _config_revision(cfg, scope="score"):
+                return jsonify({
+                    "ok": False,
+                    "stale": True,
+                    "error": "Filtering & Scoring settings were updated in another tab. Reload the page to see the latest values before saving.",
+                    "config_revision": _config_revision(cfg, scope="score"),
+                }), 409
             _old_cfg = dict(cfg)   # pre-save values, for the reconcile's changed-key check
             if "SKIP_UNPLAYED_MOVIES" in payload:
                 updates["SKIP_UNPLAYED_MOVIES"] = _coerce_bool(payload.get("SKIP_UNPLAYED_MOVIES"))
@@ -11561,13 +11595,21 @@ def api_save_score_config():
         # scoring/filter settings; no Simulate needed (favorites re-fetch from
         # Jellyfin; everything else is a pure recompute).
         reconcile = _reconcile_after_save(_old_cfg, cfg, source="filtering & scoring")
-        return jsonify({"ok": True, "config": _score_page_config(cfg), "reconcile": reconcile})
+        return jsonify({
+            "ok": True,
+            "config": _score_page_config(cfg),
+            "reconcile": reconcile,
+            "config_revision": _config_revision(cfg, scope="score"),
+        })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 400
 
 @app.route("/api/config", methods=["GET"])
 def api_get_config():
-    return jsonify(load_config())
+    cfg = load_config()
+    resp = jsonify(cfg)
+    resp.headers["X-Config-Revision"] = _config_revision(cfg, scope="config")
+    return resp
 
 
 @app.route("/api/config/reset", methods=["POST"])
@@ -11840,6 +11882,15 @@ def _coerce_notify_fields(cfg: dict, saved_cfg: dict) -> None:
     cfg["NOTIFY_CUSTOM_URLS"] = [str(u).strip() for u in _custom if str(u).strip()]
 
 
+_SCORE_CONFIG_REV_KEYS = frozenset({
+    "GRACE_PERIOD_DAYS", "MAX_IMDB_RATING", "SCORE_BALANCE",
+    "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES",
+    "NEAR_TIE_PTS", "QUALITY_BIAS", "MAX_STALENESS_MONTHS",
+    "MOVIE_CLEANUP_ENABLED", "TV_CLEANUP_ENABLED",
+    "TV_SEASON_ELIGIBILITY", "TV_MAX_SEASON_EPISODES",
+    "TV_WATCH_WEIGHT", "TV_SERIES_WATCH_BUMP",
+    "_MAX_IMDB_RATING_LAST", "_NEAR_TIE_PTS_LAST",
+})
 _INFRASTRUCTURE_CONFIG_KEYS = frozenset({
     "OUTPUT_DIR", "CHECK_PATH", "TAUTULLI_APPDATA", "RADARR_APPDATA", "SONARR_APPDATA",
 })
@@ -11851,6 +11902,25 @@ _CLIENT_EDITABLE_CONFIG_KEYS = (
     (frozenset(_CONFIG_DEFAULTS.keys()) | frozenset(notify.CONFIG_KEYS) | _CLIENT_LAST_VALUE_KEYS)
     - _INFRASTRUCTURE_CONFIG_KEYS
 )
+
+
+def _config_revision(cfg: dict | None = None, *, scope: str = "config") -> str:
+    """Stable short revision token for optimistic concurrency control (B23).
+    Hashes only the user-editable keys owned by `scope` ('config' or 'score'),
+    so background onboarding markers or saves on the OTHER settings page never
+    cause false conflicts while stale-tab overwrites are rejected with 409."""
+    data = cfg if cfg is not None else load_config()
+    if scope == "score":
+        keys = _SCORE_CONFIG_REV_KEYS
+    else:
+        # Exclude RUN_MODE (handled explicitly by B16 concurrent auto-pause
+        # preservation) and TIME_ZONE (first-launch auto-detect) ONLY? No —
+        # include RUN_MODE and TIME_ZONE too so a stale tab cannot revert a
+        # real save from another tab! Exclude score fields (merged live).
+        keys = _CLIENT_EDITABLE_CONFIG_KEYS - _SCORE_CONFIG_REV_KEYS
+    subset = {k: data.get(k) for k in sorted(keys)}
+    blob = json.dumps(subset, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:16]
 
 
 @app.route("/api/config", methods=["POST"])
@@ -12291,6 +12361,21 @@ def api_save_config():
         concurrent_autopause_reason = ""
         with _config_io_lock:
             _latest_cfg = load_config()
+            # B23: Reject stale Configuration tab saves with 409 when another
+            # tab saved newer Configuration settings since this tab loaded.
+            expected_rev = str(request.headers.get("X-Config-Revision") or "").strip()
+            if expected_rev and expected_rev != _config_revision(_latest_cfg, scope="config"):
+                # Allow a save where ONLY the scheduler's safety auto-pause
+                # changed RUN_MODE (B16 preserves that demotion cleanly below);
+                # reject if any other Configuration field changed.
+                _cmp_latest = dict(_latest_cfg, RUN_MODE=saved_cfg.get("RUN_MODE"))
+                if expected_rev != _config_revision(_cmp_latest, scope="config"):
+                    return jsonify({
+                        "ok": False,
+                        "stale": True,
+                        "error": "Settings were updated in another tab. Reload the page to see the latest values before saving.",
+                        "config_revision": _config_revision(_latest_cfg, scope="config"),
+                    }), 409
             for key in _carried_score_fields:
                 if key in _latest_cfg:
                     cfg[key] = _latest_cfg[key]
@@ -12427,6 +12512,7 @@ def api_save_config():
         return jsonify({
             "ok": True,
             "config": cfg,
+            "config_revision": _config_revision(cfg, scope="config"),
             # The just-saved config's verdicts, so the page's radios are exact
             # the moment the save returns instead of one poll stale — computed
             # AFTER the write and the reconcile, which may have rebuilt or
@@ -12517,6 +12603,26 @@ def api_imdb_download():
             tsv_data = _download_imdb_gz(url)
             if not tsv_data.startswith(b"tconst\taverageRating\tnumVotes"):
                 raise ValueError("Downloaded file did not look like the IMDb title.ratings.tsv dataset.")
+            # B3: Verify UTF-8 decoding and at least one parseable rating row so
+            # a garbled download cannot overwrite title.ratings.tsv and lock the
+            # download button for 24 hours.
+            try:
+                _sample_text = tsv_data[:65536].decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                raise ValueError("Downloaded IMDb ratings file is not valid UTF-8.")
+            _valid_row = False
+            for _ln in _sample_text.splitlines()[1:]:
+                _parts = _ln.split("\t")
+                if len(_parts) >= 3:
+                    try:
+                        float(_parts[1])
+                        int(_parts[2].strip())
+                        _valid_row = True
+                        break
+                    except ValueError:
+                        continue
+            if not _valid_row:
+                raise ValueError("Downloaded IMDb ratings file contained no usable rating rows.")
 
             tmp.write_bytes(tsv_data)
             tmp.replace(target)

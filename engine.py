@@ -117,8 +117,10 @@ import json
 import re
 import shutil
 import signal
+import sys
 import threading
 import time
+import traceback
 
 
 try:
@@ -2891,6 +2893,30 @@ def ensure_imdb_ratings():
 
     IMDB_RATINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
 
+    def _try_fetch_imdb_dataset() -> bool:
+        """Download fresh IMDb ratings from IMDB_RATINGS_URL, falling back to a
+        local title.ratings.tsv.gz in the config folder. Returns True if a new
+        TSV file was written to disk."""
+        log(f"Downloading IMDB ratings dataset from {IMDB_RATINGS_URL} ...")
+        try:
+            imdb_url = shared.require_http_url(IMDB_RATINGS_URL)
+            with urllib.request.urlopen(imdb_url, timeout=120) as resp:
+                gz_data = resp.read(_IMDB_GZ_MAX_BYTES + 1)
+            log(f"Download complete ({len(gz_data) / 1_000_000:.1f} MB). Extracting...")
+            tsv_data = _bounded_gunzip(gz_data)
+            _write_imdb_tsv(tsv_data)
+            log(f"IMDB ratings saved to {IMDB_RATINGS_PATH} ({len(tsv_data) / 1_000_000:.1f} MB).")
+            return True
+        except Exception as e:
+            record_issue("imdb_download_failed", str(e))
+            # Before giving up, fall back to a manually-provided dataset: a user
+            # whose container cannot reach the URL can drop title.ratings.tsv.gz
+            # (or the already-extracted title.ratings.tsv) into the config folder.
+            if _extract_local_imdb_gz():
+                log("Using manually-provided title.ratings.tsv.gz from the config folder.")
+                return True
+            return False
+
     # Decide whether to (re)download. This honours the Advanced → IMDb refresh
     # setting: if the local TSV is younger than refresh_days, it is reused.
     needs_download = True
@@ -2902,34 +2928,20 @@ def ensure_imdb_ratings():
         else:
             log(f"IMDB ratings file is {age_days:.1f} days old (limit={refresh_days}d), re-downloading.")
 
+    fetched = False
     if needs_download:
-        log(f"Downloading IMDB ratings dataset from {IMDB_RATINGS_URL} ...")
-        try:
-            imdb_url = shared.require_http_url(IMDB_RATINGS_URL)
-            with urllib.request.urlopen(imdb_url, timeout=120) as resp:
-                gz_data = resp.read(_IMDB_GZ_MAX_BYTES + 1)
-            log(f"Download complete ({len(gz_data) / 1_000_000:.1f} MB). Extracting...")
-            tsv_data = _bounded_gunzip(gz_data)
-            _write_imdb_tsv(tsv_data)
-            log(f"IMDB ratings saved to {IMDB_RATINGS_PATH} ({len(tsv_data) / 1_000_000:.1f} MB).")
-        except Exception as e:
-            record_issue("imdb_download_failed", str(e))
-            # Before giving up, fall back to a manually-provided dataset: a user
-            # whose container cannot reach the URL can drop title.ratings.tsv.gz
-            # (or the already-extracted title.ratings.tsv) into the config folder.
-            if _extract_local_imdb_gz():
-                log("Using manually-provided title.ratings.tsv.gz from the config folder.")
-            elif IMDB_RATINGS_PATH.exists():
-                # The copy on disk is past the configured refresh interval and
-                # the refresh failed. Deleting on stale ratings is unsafe, so
-                # this stops the run instead of quietly scoring old data.
-                age_days = (time.time() - IMDB_RATINGS_PATH.stat().st_mtime) / 86400
-                _abort_imdb_ratings(
-                    f"IMDb ratings dataset at {IMDB_RATINGS_PATH} is {age_days:.1f} days old "
-                    f"(refresh limit {refresh_days}d) and the refresh download failed. Fix the "
-                    "download or place a fresh title.ratings.tsv.gz in the config folder, then "
-                    "run again."
-                )
+        fetched = _try_fetch_imdb_dataset()
+        if not fetched and IMDB_RATINGS_PATH.exists():
+            # The copy on disk is past the configured refresh interval and
+            # the refresh failed. Deleting on stale ratings is unsafe, so
+            # this stops the run instead of quietly scoring old data.
+            age_days = (time.time() - IMDB_RATINGS_PATH.stat().st_mtime) / 86400
+            _abort_imdb_ratings(
+                f"IMDb ratings dataset at {IMDB_RATINGS_PATH} is {age_days:.1f} days old "
+                f"(refresh limit {refresh_days}d) and the refresh download failed. Fix the "
+                "download or place a fresh title.ratings.tsv.gz in the config folder, then "
+                "run again."
+            )
 
     if not IMDB_RATINGS_PATH.exists():
         _abort_imdb_ratings(
@@ -2939,11 +2951,32 @@ def ensure_imdb_ratings():
         )
 
     # Load TSV: tconst 	 averageRating 	 numVotes
+    # B3: If a "fresh" on-disk TSV is corrupt/unreadable or has zero usable rows
+    # (and we haven't already tried fetching this run), treat it like a stale copy
+    # and try download -> local .gz fallback before aborting.
     log("Loading IMDB ratings into memory...")
-    try:
-        ratings = _load_imdb_ratings_from_disk()
-    except Exception as e:
-        record_issue("imdb_load_failed", str(e))
+    ratings = None
+    load_err = None
+    for attempt in range(2):
+        try:
+            ratings = _load_imdb_ratings_from_disk()
+            load_err = None
+            if ratings:
+                break
+        except Exception as e:
+            ratings = None
+            load_err = e
+        if attempt == 0 and not fetched:
+            log(f"WARN: local IMDb ratings file at {IMDB_RATINGS_PATH} was "
+                + (f"unreadable ({load_err})" if load_err else "empty (zero usable rows)")
+                + " — attempting fresh download / local .gz fallback...")
+            if _try_fetch_imdb_dataset():
+                fetched = True
+                continue
+        break
+
+    if load_err is not None:
+        record_issue("imdb_load_failed", str(load_err))
         _abort_imdb_ratings(
             f"IMDb ratings file at {IMDB_RATINGS_PATH} could not be loaded. "
             "Simulation/live cleanup requires IMDb ratings data."
@@ -6829,6 +6862,102 @@ def _plan_stamp_current() -> bool:
                for key in _PLAN_CONFIG_KEYS)
 
 
+def _select_fast_path_plan(ordered, lead_set, *, is_protected, join, fresh, preview: bool = False) -> dict:
+    """Shared fast-path candidate classification used by BOTH _redline_fast_path
+    and _debug_cleanup_delete_preview so preview and live cleanup can never drift (B22).
+
+    In preview=True mode, entry['size_bytes'] is not mutated and messages use
+    'Would ...' phrasing; unmounted monitored branches stay queued in both modes."""
+    work = []          # (key, Path, size_bytes, entry)
+    dead = []          # marks whose file is already gone on a mounted branch
+    linked = []        # marks whose file is hardlinked: deleting frees nothing
+    unmounted = 0      # marks whose branch is offline; left alone, not "gone"
+    covered = 0
+    spared_watched = 0
+    spared_protected = 0
+    sizes_refreshed = 0
+
+    for key, entry in ordered:
+        p = Path(key)
+        if is_protected(key, entry, join.get(key)):
+            spared_protected += 1
+            if preview:
+                log(f"Would spare (protected since marked): {entry.get('title') or key}")
+            else:
+                log(f"Fast path: skipping (protected since marked): {entry.get('title') or key}")
+            continue
+        if not p.exists():
+            if not _monitored_root_present(key):
+                unmounted += 1
+                if preview and key in lead_set:
+                    log(f"Would keep queued (library branch is not mounted — storage offline): "
+                        f"{entry.get('title') or key}")
+                continue
+            dead.append(key)
+            if preview and key in lead_set:
+                log(f"Would skip (file already gone — dropped from queue): {entry.get('title') or key}")
+            continue
+        if not is_safe_to_delete(p):
+            continue
+        if key not in lead_set:
+            continue
+        if not _confirmed_unwatched(join.get(key), fresh):
+            spared_watched += 1
+            if preview:
+                log(f"Would spare (watched since marked, or unverifiable): {entry.get('title') or key}")
+            else:
+                log(f"Fast path: sparing (watched since marked, or unverifiable): {entry.get('title') or key}")
+            continue
+        try:
+            _st = p.stat()
+        except FileNotFoundError:
+            if _monitored_root_present(key):
+                dead.append(key)
+                if preview:
+                    log(f"Would skip (file already gone — dropped from queue): {entry.get('title') or key}")
+            else:
+                unmounted += 1
+                if preview:
+                    log(f"Would keep queued (library branch is not mounted — storage offline): "
+                        f"{entry.get('title') or key}")
+            continue
+        except OSError:
+            continue
+        size = _st.st_size
+        if _has_other_links(_st):
+            linked.append(key)
+            if preview:
+                log(f"Would skip (hardlinked — deleting it would free no space; "
+                    f"dropped from queue): {entry.get('title') or key}")
+            else:
+                log(f"Fast path: skipping and unmarking (hardlinked — deleting it would "
+                    f"free no space): {entry.get('title') or key}")
+            continue
+        planned = parse_int(entry.get("size_bytes"), 0)
+        if planned > 0 and size != planned:
+            sizes_refreshed += 1
+            if preview:
+                log(f"Would refresh size from disk ({planned} → {size} bytes; replaced "
+                    f"since it was planned): {entry.get('title') or key}")
+            else:
+                entry["size_bytes"] = size
+                log(f"Fast path: size refreshed from disk ({planned} → {size} bytes; "
+                    f"replaced since it was planned): {entry.get('title') or key}")
+        work.append((key, p, size, entry))
+        covered += size
+
+    return {
+        "work": work,
+        "dead": dead,
+        "linked": linked,
+        "unmounted": unmounted,
+        "covered": covered,
+        "spared_watched": spared_watched,
+        "spared_protected": spared_protected,
+        "sizes_refreshed": sizes_refreshed,
+    }
+
+
 def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
                        library_gb=None) -> bool:
     """Delete straight from the standing marked queue, in its order, WITHOUT the
@@ -6943,87 +7072,18 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
         log(f"Fast path: fresh watch re-check unavailable ({e}) — running the full scan.")
         return False
 
-    # One pass to build the deletable work list (in plan order) and prove the
-    # queue covers the target. The list deliberately spans the whole leading set,
-    # not just the minimal covering prefix: a file whose unlink later fails (say,
-    # permissions changed since Simulate) must be routed around by consuming later
-    # entries, never silently shorting the emergency.
-    work = []          # (key, Path, size_bytes, entry)
-    dead = []          # marks whose file is already gone; dropped from the queue
-    linked = []        # marks whose file is hardlinked: deleting frees nothing
-    unmounted = 0      # marks whose branch is offline; left alone, not "gone"
+    # One shared classification pass (B22) to build the deletable work list and
+    # prove the queue covers the target.
+    sel = _select_fast_path_plan(ordered, lead_set, is_protected=is_protected,
+                                 join=join, fresh=fresh, preview=False)
+    work = sel["work"]
+    dead = sel["dead"]
+    linked = sel["linked"]
+    unmounted = sel["unmounted"]
+    covered = sel["covered"]
+    spared_watched = sel["spared_watched"]
+    sizes_refreshed = sel["sizes_refreshed"]
     gone_snapshot: set = set()   # gone files, deleted here or vanished; pruned from the snapshot too
-    covered = 0
-    spared_watched = 0
-    sizes_refreshed = 0
-    for key, entry in ordered:
-        p = Path(key)
-        if is_protected(key, entry, join.get(key)):
-            log(f"Fast path: skipping (protected since marked): {entry.get('title') or key}")
-            continue
-        if not p.exists():
-            if not _monitored_root_present(key):
-                # ENOENT because this file's monitored branch is not mounted, not
-                # because the movie was removed. The gate above only asks whether
-                # ANY root is up, so one array dropping out of several still gets
-                # here — and purging would drop that whole branch from the queue
-                # AND the library snapshot, exactly what the same per-file guard
-                # in _revalidate_pending_marks exists to survive.
-                unmounted += 1
-                continue
-            # The marked file is already gone (deleted out from under us since the
-            # queue was built; e.g. the user removed the movie manually). Silently
-            # drop the dead mark and keep consuming the next in line so the target
-            # is still covered; never short the run over a stale entry.
-            dead.append(key)
-            continue
-        if not is_safe_to_delete(p):
-            continue
-        if key not in lead_set:
-            # Past the fresh-data horizon: nothing here was re-checked, so it is
-            # not deletable this run — and not "spared" either. Logging it as
-            # spared named every eligible title in the library as watched since
-            # marked, and inflated the count the fall-back message quotes. The
-            # loop still walks the whole queue for the dead-mark drop above.
-            continue
-        if not _confirmed_unwatched(join.get(key), fresh):
-            # Watched since marking, or can't be verified fresh; spare it and let
-            # the next in line cover the space instead.
-            spared_watched += 1
-            log(f"Fast path: sparing (watched since marked, or unverifiable): {entry.get('title') or key}")
-            continue
-        try:
-            _st = p.stat()
-        except FileNotFoundError:
-            # Vanished between the exists() check and stat(); a dead mark only if
-            # its branch is still mounted, same reason as above.
-            if _monitored_root_present(key):
-                dead.append(key)
-            continue
-        except OSError:
-            continue
-        size = _st.st_size
-        if _has_other_links(_st):
-            # Deleting it would free nothing (another name shares the data), so
-            # it can never cover the deficit. Drop the mark, as the next full
-            # scan would: the movie stays in the library.
-            linked.append(key)
-            log(f"Fast path: skipping and unmarking (hardlinked — deleting it would "
-                f"free no space): {entry.get('title') or key}")
-            continue
-        # The LOCAL stat is the size authority: a file replaced since the plan
-        # (a quality upgrade) keeps its place in score order, but its fresh
-        # bytes drive the coverage math and the File size optimization below,
-        # and the stored mark is updated in the same breath so the queue,
-        # the display, and the deficit prefix all read true afterwards.
-        planned = parse_int(entry.get("size_bytes"), 0)
-        if planned > 0 and size != planned:
-            sizes_refreshed += 1
-            entry["size_bytes"] = size
-            log(f"Fast path: size refreshed from disk ({planned} → {size} bytes; "
-                f"replaced since it was planned): {entry.get('title') or key}")
-        work.append((key, p, size, entry))
-        covered += size
     # Drop the dead marks from the queue so they don't linger tick after tick. If
     # coverage still falls short we fall back below, but the dead-mark cleanup is
     # persisted either way so the stale entries are gone from the cache for good.
@@ -7276,51 +7336,17 @@ def _debug_cleanup_delete_preview(to_free_bytes):
         log(f"Fresh watch re-check unavailable ({e}) — a real Cleanup would fall back to a full scan.")
         return 0, 0, False, []
 
-    # Build the deletable leading set (in plan order), sparing the same movies a
-    # real run would (protected, gone, watched-since). Bounded to the fresh-data
-    # horizon (the lead set above): a real emergency only re-checks that leading
-    # window, so we never iterate the whole (potentially thousands-long) queue.
+    # Shared selection pass (B22) so Debug Cleanup preview matches _redline_fast_path
+    # on every guard (including keeping marks on unmounted monitored branches).
     lead_set = set(lead)
-    pend, spared_watched, spared_protected = [], 0, 0
-    for key, entry in ordered:
-        p = Path(key)
-        if is_protected(key, entry, join.get(key)):
-            spared_protected += 1
-            log(f"Would spare (protected since marked): {entry.get('title') or key}")
-            continue
-        if key not in lead_set:
-            break                                   # past the fresh-data horizon
-        if not p.exists():
-            # A real Cleanup silently drops this dead mark and moves to the next;
-            # mirror that here without touching the queue.
-            log(f"Would skip (file already gone — dropped from queue): {entry.get('title') or key}")
-            continue
-        if not is_safe_to_delete(p):
-            continue
-        if not _confirmed_unwatched(join.get(key), fresh):
-            spared_watched += 1
-            log(f"Would spare (watched since marked, or unverifiable): {entry.get('title') or key}")
-            continue
-        try:
-            _st = p.stat()
-        except OSError:
-            continue
-        size = _st.st_size
-        if _has_other_links(_st):
-            log(f"Would skip (hardlinked — deleting it would free no space; "
-                f"dropped from queue): {entry.get('title') or key}")
-            continue
-        # Mirror the real fast path: a file replaced since the plan stays in
-        # line at its FRESH size (the local stat is the truth); the preview
-        # names the refresh so the numbers explain themselves. Preview only —
-        # the stored mark is not touched here.
-        planned = parse_int(entry.get("size_bytes"), 0)
-        if planned > 0 and size != planned:
-            log(f"Would refresh size from disk ({planned} → {size} bytes; replaced "
-                f"since it was planned): {entry.get('title') or key}")
-        pend.append({"retention_score": float(entry.get("score") or 0.0),
-                     "file_size": size, "title": str(entry.get("title") or p.name),
-                     "_path": p, "_entry": entry, **_entry_quality(entry)})
+    sel = _select_fast_path_plan(ordered, lead_set, is_protected=is_protected,
+                                 join=join, fresh=fresh, preview=True)
+    spared_watched = sel["spared_watched"]
+    spared_protected = sel["spared_protected"]
+    pend = [{"retention_score": float(entry.get("score") or 0.0),
+             "file_size": size, "title": str(entry.get("title") or p.name),
+             "_path": p, "_entry": entry, **_entry_quality(entry)}
+            for _key, p, size, entry in sel["work"]]
 
     # Select WHICH to delete with the SAME File size optimization the real fast
     # path uses (_pop_next_deletion), against the live remaining target, and log
@@ -8868,6 +8894,48 @@ def _read_library_size(*, usage_info, used_gb, free_gb, _is_info):
     return library_gb, total_gb, measure_fresh
 
 
+_ENGINE_LOCK_FD = None
+
+
+def _acquire_engine_lock():
+    """Cross-process exclusive lock on OUTPUT_DIR/.engine.lock (B21) so a cron
+    or CLI invocation cannot overlap an active app-driven engine run and wipe
+    its queue/marks. Returns True on success, False if another engine holds it."""
+    global _ENGINE_LOCK_FD
+    if fcntl is None or _ENGINE_LOCK_FD is not None:
+        return True
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        lock_path = OUTPUT_DIR / ".engine.lock"
+        fd = _os.open(str(lock_path), _os.O_CREAT | _os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _os.close(fd)
+            return False
+        _ENGINE_LOCK_FD = fd
+        return True
+    except OSError:
+        # Read-only or non-locking filesystem: fall through rather than break runs.
+        return True
+
+
+def _release_engine_lock():
+    global _ENGINE_LOCK_FD
+    fd = _ENGINE_LOCK_FD
+    _ENGINE_LOCK_FD = None
+    if fd is not None:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            _os.close(fd)
+        except OSError:
+            pass
+
+
 def main():
     # Load saved config from JSON file (Docker / web UI mode).
     _load_config_from_file()
@@ -8875,6 +8943,15 @@ def main():
     if _MODE_OVERRIDE:
         global RUN_MODE
         RUN_MODE = _MODE_OVERRIDE
+
+    # B21: Acquire cross-process flock BEFORE reset_log() / emit_progress() so a
+    # colliding second invocation never truncates the active run's log or progress.
+    if not _acquire_engine_lock():
+        sys.stderr.write(
+            f"MediaReducer: another engine.py process is already running in {OUTPUT_DIR} — exiting.\n"
+        )
+        raise SystemExit(1)
+    atexit.register(_release_engine_lock)
 
     global LOGFILE, _QUIET_PROGRESS
     if RUN_MODE in ("debug_info", "reconcile"):
@@ -8939,6 +9016,7 @@ def main():
                 refetch_protection=_os.environ.get("MEDIAREDUCER_RECONCILE_REFETCH", "") == "1")
         except Exception as e:
             log(f"Reconcile aborted: {e}")
+            raise SystemExit(1)
         return
 
     emit_progress(schema=1, status="running", phase="checking", mode=RUN_MODE,
@@ -9192,5 +9270,22 @@ if __name__ == "__main__":
     # rather than relying on atexit hooks that some exit paths skip.
     try:
         main()
+    except SystemExit:
+        raise
+    except Exception:
+        # B19: Record unhandled tracebacks into lastrun.log + stderr so crashes
+        # never vanish silently.
+        tb = traceback.format_exc()
+        try:
+            log(f"ERROR: Unhandled exception in engine:\n{tb.rstrip()}")
+        except Exception:
+            pass
+        try:
+            emit_progress(status="error", message="Run ended unexpectedly — see the log for details.")
+        except Exception:
+            pass
+        sys.stderr.write(tb)
+        raise SystemExit(1)
     finally:
         _finalize_run()
+        _release_engine_lock()

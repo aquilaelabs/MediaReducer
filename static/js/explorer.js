@@ -343,13 +343,20 @@ async function saveCfgToConfig(){
       const v=num('c-tie',null);
       if(v!=null&&v>=0.5&&v<=25)payload._NEAR_TIE_PTS_LAST=v;
     }
+    const _hdrs={'Content-Type':'application/json'};
+    if(typeof expConfigRevision==='string'&&expConfigRevision){
+      _hdrs['X-Config-Revision']=expConfigRevision;
+    }
     const r=await fetch('/api/score-config',{
       method:'POST',
-      headers:{'Content-Type':'application/json'},
+      headers:_hdrs,
       body:JSON.stringify(payload)
     });
     const data=await r.json().catch(()=>({}));
     if(!r.ok||!data.ok)throw new Error(data.error||'Could not save scoring config.');
+    if(typeof data.config_revision==='string'&&data.config_revision){
+      expConfigRevision=data.config_revision;
+    }
     if(data.config){
       // The response is authoritative: null means an enabled save cleared
       // the memory, so mirror it rather than keeping a stale value.

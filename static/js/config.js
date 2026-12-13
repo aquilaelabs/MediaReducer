@@ -3633,13 +3633,20 @@ async function saveConfig() {
   _setSavePending(true);   // (re-)assert the working look for the save itself
 
   try {
+    const _headers = { 'Content-Type': 'application/json' };
+    if (typeof _configRevision === 'string' && _configRevision) {
+      _headers['X-Config-Revision'] = _configRevision;
+    }
     const r = await fetch('/api/config', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _headers,
       body: JSON.stringify(cfg),
     });
     const d = await r.json();
     if (d.ok) {
+      if (typeof d.config_revision === 'string' && d.config_revision) {
+        _configRevision = d.config_revision;
+      }
       // B90: Capture the live form BEFORE mutating _savedConfig / _savedConfigHealth
       // so saving the first monitored dir or fixing a connection doesn't change
       // getFormConfig()'s threshold readout and falsely flag the form dirty.
