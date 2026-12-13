@@ -1239,19 +1239,20 @@ def _connection_onboarding_needed(cfg: dict | None = None) -> bool:
 
 
 def _mark_connection_onboarding_seen(cfg: dict | None = None) -> dict:
-    """Persist that the user has visited Config so the first-run cue stops."""
+    """Persist that the user has visited Config so the first-run cue stops.
+    Always reloads under _config_io_lock so concurrent saves are never overwritten."""
     with _config_io_lock:
-        cfg = dict(cfg or load_config())
+        fresh = load_config()
         changed = False
-        if not cfg.get(CONNECTION_ONBOARDING_SEEN_KEY):
-            cfg[CONNECTION_ONBOARDING_SEEN_KEY] = True
+        if not fresh.get(CONNECTION_ONBOARDING_SEEN_KEY):
+            fresh[CONNECTION_ONBOARDING_SEEN_KEY] = True
             changed = True
-        if _has_saved_connection_credentials(cfg) and not cfg.get(CONNECTION_EVER_CONFIGURED_KEY):
-            cfg[CONNECTION_EVER_CONFIGURED_KEY] = True
+        if _has_saved_connection_credentials(fresh) and not fresh.get(CONNECTION_EVER_CONFIGURED_KEY):
+            fresh[CONNECTION_EVER_CONFIGURED_KEY] = True
             changed = True
         if changed:
-            save_config(cfg)
-        return cfg
+            save_config(fresh)
+        return fresh
 
 
 def _welcome_guide_needed(cfg: dict | None = None) -> bool:
@@ -1443,31 +1444,37 @@ def _sync_scheduler_mode_with_db() -> None:
     try:
         if _run_active or _summary_active:
             return
-        cfg = load_config()
-        mode = cfg.get("RUN_MODE")
-        db_fresh = _library_db_fresh(cfg)
-        if mode == "off":
-            # Waking needs the whole working set, not just the database; a
-            # server may have been deselected, or the last space trigger
-            # disarmed, while the scheduler rested.
-            if (cfg.get(RUN_MODE_USER_PAUSED_KEY)
-                    or not (db_fresh and _has_monitored_dirs(cfg)
-                            and _any_space_trigger_armed(cfg)
-                            and (cfg.get("USE_PLEX") or cfg.get("USE_JELLYFIN")))):
+        woke = False
+        demoted = False
+        with _config_io_lock:
+            cfg = load_config()
+            mode = cfg.get("RUN_MODE")
+            db_fresh = _library_db_fresh(cfg)
+            if mode == "off":
+                # Waking needs the whole working set, not just the database; a
+                # server may have been deselected, or the last space trigger
+                # disarmed, while the scheduler rested.
+                if (cfg.get(RUN_MODE_USER_PAUSED_KEY)
+                        or not (db_fresh and _has_monitored_dirs(cfg)
+                                and _any_space_trigger_armed(cfg)
+                                and (cfg.get("USE_PLEX") or cfg.get("USE_JELLYFIN")))):
+                    return
+                cfg["RUN_MODE"] = "paused"
+                woke = save_config(cfg)
+            elif not db_fresh and mode in ("paused", "headroom"):
+                # Demoting keys on the DATABASE alone: setup completeness (servers,
+                # paths) only changes through a config save, which applies the full
+                # lifecycle itself.
+                cfg["RUN_MODE"] = "off"
+                cfg.pop(RUN_MODE_USER_PAUSED_KEY, None)   # the system parked it, so it must wake
+                demoted = save_config(cfg)
+            else:
                 return
-            cfg["RUN_MODE"] = "paused"
-            if save_config(cfg):
-                _restart_schedule_clock()
-                print("Library scan complete — Scheduler Mode set to Monitor Only.", flush=True)
+        if woke:
+            _restart_schedule_clock()
+            print("Library scan complete — Scheduler Mode set to Monitor Only.", flush=True)
             return
-        # Demoting keys on the DATABASE alone: setup completeness (servers,
-        # paths) only changes through a config save, which applies the full
-        # lifecycle itself.
-        if db_fresh or mode not in ("paused", "headroom"):
-            return
-        cfg["RUN_MODE"] = "off"
-        cfg.pop(RUN_MODE_USER_PAUSED_KEY, None)   # the system parked it, so it must wake
-        if save_config(cfg):
+        if demoted:
             _restart_schedule_clock()
             print("The library database is missing or out of date — Scheduler Mode "
                   "rests at Paused; run Simulate and Monitor Only re-enables "
@@ -1957,23 +1964,24 @@ def api_timezone_init():
     deliberate choice or an existing install is never overwritten. Keeps "auto"
     if the posted zone is missing or invalid. Only touches TIME_ZONE + the flag;
     not the full config-save path."""
-    cfg = load_config()
-    already = (cfg.get("_TIME_ZONE_AUTODETECTED")
-               or cfg.get(CONNECTION_EVER_CONFIGURED_KEY)
-               or str(cfg.get("TIME_ZONE", "auto")).strip().lower() != "auto")
-    if already:
-        return jsonify({"ok": True, "already": True, "time_zone": cfg.get("TIME_ZONE", "auto")})
-    if _run_active:
-        # Never rewrite config mid-run; the next page load retries.
-        return jsonify({"ok": False, "deferred": True})
     tz = str((request.get_json(silent=True) or {}).get("tz") or "").strip()
     try:
         applied = _validate_time_zone(tz) if tz else "auto"
     except ValueError:
         applied = "auto"   # unknown browser zone; stay on the container clock
-    cfg["TIME_ZONE"] = applied
-    cfg["_TIME_ZONE_AUTODETECTED"] = True
-    save_config(cfg)
+    with _config_io_lock:
+        cfg = load_config()
+        already = (cfg.get("_TIME_ZONE_AUTODETECTED")
+                   or cfg.get(CONNECTION_EVER_CONFIGURED_KEY)
+                   or str(cfg.get("TIME_ZONE", "auto")).strip().lower() != "auto")
+        if already:
+            return jsonify({"ok": True, "already": True, "time_zone": cfg.get("TIME_ZONE", "auto")})
+        if _run_active:
+            # Never rewrite config mid-run; the next page load retries.
+            return jsonify({"ok": False, "deferred": True})
+        cfg["TIME_ZONE"] = applied
+        cfg["_TIME_ZONE_AUTODETECTED"] = True
+        save_config(cfg)
     if _apply_configured_time_zone(cfg):
         # Startup judged today's slot under the CONTAINER clock; re-judge under
         # the detected zone, in both directions: burn if the corrected clock is
@@ -2986,6 +2994,7 @@ def run_summary_sync(timeout: int = 600, *, defer_reconcile: bool = False) -> tu
 # Summary-class background job: it shares _summary_active so it can never overlap a
 # real run or a Summary, and it queues behind one that's already in flight.
 _reconcile_queued = None   # (refetch: bool, trigger: str) waiting for the active job
+_reconcile_held_lock = threading.Lock()
 _reconcile_held = None      # a refetch reconcile held because a needed server was down
 # A queue rebuild is running or about to. _summary_active alone cannot say so —
 # a plain Summary refresh sets it too — and the difference is what the page
@@ -3162,18 +3171,23 @@ def _reconcile_after_save(old_cfg: dict, new_cfg: dict, *, source: str) -> str:
     new_refetch = any(_plan_value_changed(old_cfg.get(k), new_cfg.get(k)) for k in _RECONCILE_REFETCH_KEYS)
     if not (pure or new_refetch) or not _has_monitored_dirs(new_cfg):
         return "none"
+    with _reconcile_held_lock:
+        prev_held = _reconcile_held
     # Preserve any previously-held protection refetch across subsequent pure-key
     # saves so a pure reconcile never stamps new protection settings onto stale data.
-    prev_refetch = bool(_reconcile_held and _reconcile_held[0])
+    prev_refetch = bool(prev_held and prev_held[0])
     refetch = new_refetch or prev_refetch
     if refetch and not _refresh_connection_health_cache(new_cfg, probe=True).get("critical_ok", False):
         # Hold it: the Connections check (just refreshed) flags the down server, and
         # _retry_held_reconcile fires this once the connection recovers or the server
         # is disabled. Coalesce with any earlier held request (either wanting a
         # refetch keeps it).
-        _reconcile_held = (True, source)
+        with _reconcile_held_lock:
+            _reconcile_held = (True, source)
         return "held_connection"
-    _reconcile_held = None            # a change that reconciled supersedes a held one
+    with _reconcile_held_lock:
+        if _reconcile_held == prev_held:
+            _reconcile_held = None            # a change that reconciled supersedes a held one
     run_reconcile(refetch=refetch, trigger=source)
     return "started"
 
@@ -3186,19 +3200,27 @@ def _retry_held_reconcile(cfg: dict | None = None) -> bool:
     re-save or a passing Connections check applies it sooner. Returns True if it
     launched a reconcile."""
     global _reconcile_held
-    if not _reconcile_held:
+    with _reconcile_held_lock:
+        held = _reconcile_held
+    if not held:
         return False
     cfg = cfg or load_config()
     if not _has_monitored_dirs(cfg):
-        _reconcile_held = None
+        with _reconcile_held_lock:
+            if _reconcile_held == held:
+                _reconcile_held = None
         return False
-    refetch, trigger = _reconcile_held
+    refetch, trigger = held
     # If both servers are off there's nothing to re-fetch; a pure recompute applies
     # the change; otherwise require the connection to be healthy before re-fetching.
     needs_server = refetch and (cfg.get("USE_PLEX") or cfg.get("USE_JELLYFIN"))
     if needs_server and not _refresh_connection_health_cache(cfg, probe=True).get("critical_ok", False):
         return False
-    _reconcile_held = None
+    with _reconcile_held_lock:
+        if _reconcile_held != held:
+            # A newer save updated _reconcile_held while our probe ran; keep it.
+            return False
+        _reconcile_held = None
     run_reconcile(refetch=needs_server, trigger=trigger)
     return True
 
@@ -9898,12 +9920,13 @@ def _dismiss_autopause_note() -> tuple[bool, bool, str]:
     else, deliberately: a dismissal must not carry whatever is half-typed in the
     form on screen into config.json the way a full save would. Only the note
     goes; the mode it describes already changed and stays where it is."""
-    cfg = load_config()
-    if not cfg.get("_RUN_MODE_AUTOPAUSE_REASON"):
-        return True, False, ""
-    cfg.pop("_RUN_MODE_AUTOPAUSE_REASON", None)
-    if not save_config(cfg):
-        return False, False, "Could not write to /config — the note stays until that is fixed."
+    with _config_io_lock:
+        cfg = load_config()
+        if not cfg.get("_RUN_MODE_AUTOPAUSE_REASON"):
+            return True, False, ""
+        cfg.pop("_RUN_MODE_AUTOPAUSE_REASON", None)
+        if not save_config(cfg):
+            return False, False, "Could not write to /config — the note stays until that is fixed."
     return True, True, ""
 
 
@@ -10503,9 +10526,9 @@ def config_page():
     with open(DEFAULT_CFG_PATH) as _f:
         defaults = json.load(_f)
     cfg = load_config()
+    # B64: GET /config must not mutate config.json; the page posts to
+    # /api/onboarding/seen on load to record the visit under CSRF protection.
     connection_onboarding_active = _connection_onboarding_needed(cfg)
-    if connection_onboarding_active:
-        cfg = _mark_connection_onboarding_seen(cfg)
     disk = disk_stats()
     url_defaults = _connection_url_defaults(cfg)
     url_placeholders = {k: (url_defaults.get(k) or _GENERIC_URL_PLACEHOLDERS[k])
@@ -10778,7 +10801,17 @@ def api_welcome_seen():
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)}), 500
 
-@app.route("/api/config/check", methods=["POST", "GET"])
+@app.route("/api/onboarding/seen", methods=["POST"])
+def api_onboarding_seen():
+    """Persist that the user visited the Configuration page (replaces GET /config write)."""
+    try:
+        _mark_connection_onboarding_seen()
+        return jsonify({"ok": True})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@app.route("/api/config/check", methods=["POST"])
 def api_config_check():
     """Run a fast configuration health check for the Config page."""
     saved_cfg = load_config()
@@ -11267,88 +11300,89 @@ def api_save_score_config():
                 raise ValueError("Max staleness must be 1–120 months.")
             updates["MAX_STALENESS_MONTHS"] = _clamp_staleness_months(stale_val)
 
-        cfg = load_config()
-        _old_cfg = dict(cfg)   # pre-save values, for the reconcile's changed-key check
-        if "SKIP_UNPLAYED_MOVIES" in payload:
-            updates["SKIP_UNPLAYED_MOVIES"] = _coerce_bool(payload.get("SKIP_UNPLAYED_MOVIES"))
-        if "PROTECT_JELLYFIN_FAVORITES" in payload:
-            updates["PROTECT_JELLYFIN_FAVORITES"] = _coerce_bool(payload.get("PROTECT_JELLYFIN_FAVORITES"))
-        # The per-type cleanup switches live on the Filtering & Scoring page:
-        # movies off empties the deletion plan (a pure reconcile below), TV off
-        # stops the season plan preview from proposing seasons.
-        if "MOVIE_CLEANUP_ENABLED" in payload:
-            updates["MOVIE_CLEANUP_ENABLED"] = _coerce_bool(payload.get("MOVIE_CLEANUP_ENABLED"), default=False)
-        if "TV_CLEANUP_ENABLED" in payload:
-            updates["TV_CLEANUP_ENABLED"] = _coerce_bool(payload.get("TV_CLEANUP_ENABLED"), default=False)
-        # Disabled optional fields keep their last entered value so the grayed-out field
-        # still shows it (surviving restarts). Prefer the text still in the disabled
-        # input (posted as _<key>_LAST), then the value this save is disabling, then the
-        # memory on disk. Saving the field enabled clears its memory.
-        for _opt_key, _opt_clamp in (("MAX_IMDB_RATING", _clamp_max_imdb_rating),
-                                     ("NEAR_TIE_PTS", _clamp_near_tie_pts)):
-            if _opt_key not in updates:
-                continue
-            _last_key = f"_{_opt_key}_LAST"
-            if updates[_opt_key] is None:
-                _last = next((v for v in (_opt_clamp(payload.get(_last_key)),
-                                          _opt_clamp(cfg.get(_opt_key)),
-                                          _opt_clamp(cfg.get(_last_key)))
-                              if v is not None), None)
-                if _last is not None:
-                    updates[_last_key] = _last
+        with _config_io_lock:
+            cfg = load_config()
+            _old_cfg = dict(cfg)   # pre-save values, for the reconcile's changed-key check
+            if "SKIP_UNPLAYED_MOVIES" in payload:
+                updates["SKIP_UNPLAYED_MOVIES"] = _coerce_bool(payload.get("SKIP_UNPLAYED_MOVIES"))
+            if "PROTECT_JELLYFIN_FAVORITES" in payload:
+                updates["PROTECT_JELLYFIN_FAVORITES"] = _coerce_bool(payload.get("PROTECT_JELLYFIN_FAVORITES"))
+            # The per-type cleanup switches live on the Filtering & Scoring page:
+            # movies off empties the deletion plan (a pure reconcile below), TV off
+            # stops the season plan preview from proposing seasons.
+            if "MOVIE_CLEANUP_ENABLED" in payload:
+                updates["MOVIE_CLEANUP_ENABLED"] = _coerce_bool(payload.get("MOVIE_CLEANUP_ENABLED"), default=False)
+            if "TV_CLEANUP_ENABLED" in payload:
+                updates["TV_CLEANUP_ENABLED"] = _coerce_bool(payload.get("TV_CLEANUP_ENABLED"), default=False)
+            # Disabled optional fields keep their last entered value so the grayed-out field
+            # still shows it (surviving restarts). Prefer the text still in the disabled
+            # input (posted as _<key>_LAST), then the value this save is disabling, then the
+            # memory on disk. Saving the field enabled clears its memory.
+            for _opt_key, _opt_clamp in (("MAX_IMDB_RATING", _clamp_max_imdb_rating),
+                                         ("NEAR_TIE_PTS", _clamp_near_tie_pts)):
+                if _opt_key not in updates:
+                    continue
+                _last_key = f"_{_opt_key}_LAST"
+                if updates[_opt_key] is None:
+                    _last = next((v for v in (_opt_clamp(payload.get(_last_key)),
+                                              _opt_clamp(cfg.get(_opt_key)),
+                                              _opt_clamp(cfg.get(_last_key)))
+                                  if v is not None), None)
+                    if _last is not None:
+                        updates[_last_key] = _last
+                    else:
+                        cfg.pop(_last_key, None)
                 else:
                     cfg.pop(_last_key, None)
-            else:
-                cfg.pop(_last_key, None)
-        cfg.update(updates)
-        # Turning BOTH types off from this page leaves nothing for an armed
-        # Automatic Cleanup to delete, and the Configuration page's own gate
-        # cannot help — it is a different page, and this save never passes
-        # through it. So it drops to Monitor Only here, the same way a
-        # threshold or connection change does, with a reason the dashboard can
-        # explain. Refusing the save instead would make turning cleanup off
-        # require switching modes first, which is backwards for the safer
-        # direction of travel.
-        if (_is_cleanup_mode(cfg.get("RUN_MODE"))
-                and not (cfg.get("MOVIE_CLEANUP_ENABLED") or cfg.get("TV_CLEANUP_ENABLED"))):
-            cfg["RUN_MODE"] = "paused"
-            cfg["_RUN_MODE_AUTOPAUSE_REASON"] = ("neither movies nor TV shows are allowed to be "
-                                                 "cleaned up — allow a type in Filtering & Scoring, "
-                                                 "then re-enable Automatic Cleanup.")
-        # B36: Enabling TV_CLEANUP_ENABLED or widening TV season rules while
-        # Automatic Cleanup is armed must pause Automatic Cleanup so unpreviewed
-        # TV seasons are never deleted before a Simulate.
-        if _is_cleanup_mode(cfg.get("RUN_MODE")):
-            _old_tv_on = _coerce_bool(_old_cfg.get("TV_CLEANUP_ENABLED"), default=False)
-            _new_tv_on = _coerce_bool(cfg.get("TV_CLEANUP_ENABLED"), default=False)
-            _elig_rank = {"oldest": 0, "except_newest": 1, "all": 2}
-            _old_elig = _elig_rank.get(str(_old_cfg.get("TV_SEASON_ELIGIBILITY") or "oldest").lower(), 0)
-            _new_elig = _elig_rank.get(str(cfg.get("TV_SEASON_ELIGIBILITY") or "oldest").lower(), 0)
-            try:
-                _old_eps = int(float(_old_cfg.get("TV_MAX_SEASON_EPISODES")
-                                     if _old_cfg.get("TV_MAX_SEASON_EPISODES") is not None
-                                     else TV_MAX_SEASON_EPISODES_DEFAULT))
-            except (TypeError, ValueError):
-                _old_eps = TV_MAX_SEASON_EPISODES_DEFAULT
-            try:
-                _new_eps = int(float(cfg.get("TV_MAX_SEASON_EPISODES")
-                                     if cfg.get("TV_MAX_SEASON_EPISODES") is not None
-                                     else TV_MAX_SEASON_EPISODES_DEFAULT))
-            except (TypeError, ValueError):
-                _new_eps = TV_MAX_SEASON_EPISODES_DEFAULT
-            _eps_widened = (_old_eps > 0 and (_new_eps == 0 or _new_eps > _old_eps))
-            _tv_widened = ((not _old_tv_on and _new_tv_on)
-                           or (_new_tv_on and (_new_elig > _old_elig or _eps_widened)))
-            if _tv_widened:
+            cfg.update(updates)
+            # Turning BOTH types off from this page leaves nothing for an armed
+            # Automatic Cleanup to delete, and the Configuration page's own gate
+            # cannot help — it is a different page, and this save never passes
+            # through it. So it drops to Monitor Only here, the same way a
+            # threshold or connection change does, with a reason the dashboard can
+            # explain. Refusing the save instead would make turning cleanup off
+            # require switching modes first, which is backwards for the safer
+            # direction of travel.
+            if (_is_cleanup_mode(cfg.get("RUN_MODE"))
+                    and not (cfg.get("MOVIE_CLEANUP_ENABLED") or cfg.get("TV_CLEANUP_ENABLED"))):
                 cfg["RUN_MODE"] = "paused"
-                cfg["_RUN_MODE_AUTOPAUSE_REASON"] = (
-                    "TV cleanup scope widened — run Simulate to review the updated "
-                    "deletion plan, then re-enable Automatic Cleanup."
-                )
-        if not save_config(cfg):
-            return _invalid_config_response() or (jsonify({
-                "ok": False, "error": "Save was refused — config.json changed on disk. Reload the page.",
-            }), 409)
+                cfg["_RUN_MODE_AUTOPAUSE_REASON"] = ("neither movies nor TV shows are allowed to be "
+                                                     "cleaned up — allow a type in Filtering & Scoring, "
+                                                     "then re-enable Automatic Cleanup.")
+            # B36: Enabling TV_CLEANUP_ENABLED or widening TV season rules while
+            # Automatic Cleanup is armed must pause Automatic Cleanup so unpreviewed
+            # TV seasons are never deleted before a Simulate.
+            if _is_cleanup_mode(cfg.get("RUN_MODE")):
+                _old_tv_on = _coerce_bool(_old_cfg.get("TV_CLEANUP_ENABLED"), default=False)
+                _new_tv_on = _coerce_bool(cfg.get("TV_CLEANUP_ENABLED"), default=False)
+                _elig_rank = {"oldest": 0, "except_newest": 1, "all": 2}
+                _old_elig = _elig_rank.get(str(_old_cfg.get("TV_SEASON_ELIGIBILITY") or "oldest").lower(), 0)
+                _new_elig = _elig_rank.get(str(cfg.get("TV_SEASON_ELIGIBILITY") or "oldest").lower(), 0)
+                try:
+                    _old_eps = int(float(_old_cfg.get("TV_MAX_SEASON_EPISODES")
+                                         if _old_cfg.get("TV_MAX_SEASON_EPISODES") is not None
+                                         else TV_MAX_SEASON_EPISODES_DEFAULT))
+                except (TypeError, ValueError):
+                    _old_eps = TV_MAX_SEASON_EPISODES_DEFAULT
+                try:
+                    _new_eps = int(float(cfg.get("TV_MAX_SEASON_EPISODES")
+                                         if cfg.get("TV_MAX_SEASON_EPISODES") is not None
+                                         else TV_MAX_SEASON_EPISODES_DEFAULT))
+                except (TypeError, ValueError):
+                    _new_eps = TV_MAX_SEASON_EPISODES_DEFAULT
+                _eps_widened = (_old_eps > 0 and (_new_eps == 0 or _new_eps > _old_eps))
+                _tv_widened = ((not _old_tv_on and _new_tv_on)
+                               or (_new_tv_on and (_new_elig > _old_elig or _eps_widened)))
+                if _tv_widened:
+                    cfg["RUN_MODE"] = "paused"
+                    cfg["_RUN_MODE_AUTOPAUSE_REASON"] = (
+                        "TV cleanup scope widened — run Simulate to review the updated "
+                        "deletion plan, then re-enable Automatic Cleanup."
+                    )
+            if not save_config(cfg):
+                return _invalid_config_response() or (jsonify({
+                    "ok": False, "error": "Save was refused — config.json changed on disk. Reload the page.",
+                }), 409)
         # Rebuild the marked/eligible queue in place from the snapshot under the new
         # scoring/filter settings; no Simulate needed (favorites re-fetch from
         # Jellyfin; everything else is a pure recompute).
@@ -11421,7 +11455,8 @@ def api_reset_config():
                 "error": "A run started — try the reset again in a moment.",
             }), 409
         _store_reset_epoch += 1
-        _reconcile_held = None
+        with _reconcile_held_lock:
+            _reconcile_held = None
         _reconcile_queued = None
         _summary_queued = False
         _TV_PASS_PLAN.clear()
@@ -12074,30 +12109,50 @@ def api_save_config():
         # killing it would cost the day's scan and notification for nothing.
         should_abort_active_run = (_is_cleanup_mode(saved_cfg.get("RUN_MODE"))
                                    and not _is_cleanup_mode(cfg.get("RUN_MODE")))
-        # Refresh the carried Filtering & Scoring fields from the CURRENT file, not the
-        # snapshot taken before the multi-second probes above; a /api/score-config save
-        # that landed mid-probe would otherwise be reverted by this write.
-        _latest_cfg = load_config()
-        for key in _carried_score_fields:
-            if key in _latest_cfg:
-                cfg[key] = _latest_cfg[key]
-        # Never persist a config the loader would flag. The form can't produce these,
-        # but a scripted POST could (HEADROOM_GB=1e999, a non-list MOVIE_EXTENSIONS, a
-        # non-string API key…); saved unchecked it would wedge every endpoint behind
-        # the "config.json was edited outside MediaReducer" lockout on next load.
-        _outgoing_issues = _config_file_issues(cfg)
-        if _outgoing_issues:
-            return jsonify({
-                "ok": False,
-                "error": "Save rejected — " + "; ".join(
-                    f"{i['key']} {i['message']}" for i in _outgoing_issues),
-                "invalid_config": _outgoing_issues,
-            }), 400
-        if not save_config(cfg):
-            # A hand edit landed between the entry guard and the write.
-            return _invalid_config_response() or (jsonify({
-                "ok": False, "error": "Save was refused — config.json changed on disk. Reload the page.",
-            }), 409)
+        # B16 & B71: Re-read under _config_io_lock right before persisting so
+        # concurrent writes during the multi-second probes (a /api/score-config
+        # save, an onboarding/timezone marker, or a scheduler safety auto-pause
+        # of Automatic Cleanup) are preserved instead of overwritten.
+        forced_pause_by_concurrent_demote = False
+        concurrent_autopause_reason = ""
+        with _config_io_lock:
+            _latest_cfg = load_config()
+            for key in _carried_score_fields:
+                if key in _latest_cfg:
+                    cfg[key] = _latest_cfg[key]
+            cfg = _preserve_connection_onboarding_flags(cfg, _latest_cfg)
+            if _latest_cfg.get("_TIME_ZONE_AUTODETECTED"):
+                cfg["_TIME_ZONE_AUTODETECTED"] = True
+            # If the scheduler (or a score-config save) safety-demoted Automatic
+            # Cleanup while this save was probing, keep that demotion and its
+            # explanation instead of silently re-arming Automatic Cleanup.
+            if (_latest_cfg.get("RUN_MODE") != saved_cfg.get("RUN_MODE")
+                    and _is_cleanup_mode(cfg.get("RUN_MODE"))
+                    and not _is_cleanup_mode(_latest_cfg.get("RUN_MODE"))):
+                cfg["RUN_MODE"] = _latest_cfg["RUN_MODE"]
+                if _latest_cfg.get("_RUN_MODE_AUTOPAUSE_REASON"):
+                    cfg["_RUN_MODE_AUTOPAUSE_REASON"] = _latest_cfg["_RUN_MODE_AUTOPAUSE_REASON"]
+                    concurrent_autopause_reason = str(_latest_cfg["_RUN_MODE_AUTOPAUSE_REASON"])
+                if _latest_cfg.get(RUN_MODE_USER_PAUSED_KEY):
+                    cfg[RUN_MODE_USER_PAUSED_KEY] = True
+                forced_pause_by_concurrent_demote = True
+            # Never persist a config the loader would flag. The form can't produce these,
+            # but a scripted POST could (HEADROOM_GB=1e999, a non-list MOVIE_EXTENSIONS, a
+            # non-string API key…); saved unchecked it would wedge every endpoint behind
+            # the "config.json was edited outside MediaReducer" lockout on next load.
+            _outgoing_issues = _config_file_issues(cfg)
+            if _outgoing_issues:
+                return jsonify({
+                    "ok": False,
+                    "error": "Save rejected — " + "; ".join(
+                        f"{i['key']} {i['message']}" for i in _outgoing_issues),
+                    "invalid_config": _outgoing_issues,
+                }), 400
+            if not save_config(cfg):
+                # A hand edit landed between the entry guard and the write.
+                return _invalid_config_response() or (jsonify({
+                    "ok": False, "error": "Save was refused — config.json changed on disk. Reload the page.",
+                }), 409)
         # B49: Only commit global caches/verdicts and spawn TV inventory refresh
         # AFTER validation and save_config(cfg) have both succeeded.
         _commit_captured_verdict(_save_verdict_buf)
@@ -12220,7 +12275,8 @@ def api_save_config():
             "run_mode_forced_off": setup_mode_lifecycle == "forced_off",
             "automatic_run_mode_paused": (forced_pause_for_api_change or forced_pause_for_tautulli
                                           or forced_pause_for_monitor_change
-                                          or forced_pause_for_threshold_change),
+                                          or forced_pause_for_threshold_change
+                                          or forced_pause_by_concurrent_demote),
             "automatic_run_mode_paused_reason": (
                 "connection settings changed."
                 if forced_pause_for_api_change else
@@ -12230,7 +12286,9 @@ def api_save_config():
                 if forced_pause_for_threshold_change else
                 (save_health.get("required_tooltip") if save_health else "")
                 or "the media server connection is not healthy."
-                if forced_pause_for_tautulli else ""
+                if forced_pause_for_tautulli else
+                (concurrent_autopause_reason or "Automatic Cleanup was paused while saving.")
+                if forced_pause_by_concurrent_demote else ""
             ),
             "radarr_cleanup_forced_disabled": radarr_cleanup_forced_disabled,
             "summary_refresh_started": summary_started,
@@ -13211,15 +13269,19 @@ def _tick_cleanup_branch(cfg: dict, refresh_ok: bool, refresh_msg: str,
         # copied in push the cap past the safety floor. Silently skipping every tick
         # left Automatic Cleanup armed with nothing running and no explanation: pause with the
         # reason, like every other forced pause. Re-arming takes the two-click confirm.
-        fresh_cfg = load_config()   # fresh: don't clobber a save that landed mid-summary
-        if _is_cleanup_mode(fresh_cfg.get("RUN_MODE")):
-            fresh_cfg["RUN_MODE"] = "paused"
-            fresh_cfg["_RUN_MODE_AUTOPAUSE_REASON"] = (threshold_state.get("cleanup_tooltip")
-                                                       or "Space Thresholds are no longer safe.")
-            if save_config(fresh_cfg):
-                _restart_schedule_clock()
-                print("Scheduled tick: Space Thresholds unsafe — Automatic Cleanup paused "
-                      f"({fresh_cfg['_RUN_MODE_AUTOPAUSE_REASON']})", flush=True)
+        reason = (threshold_state.get("cleanup_tooltip")
+                  or "Space Thresholds are no longer safe.")
+        paused_ok = False
+        with _config_io_lock:
+            fresh_cfg = load_config()   # fresh: don't clobber a save that landed mid-summary
+            if _is_cleanup_mode(fresh_cfg.get("RUN_MODE")):
+                fresh_cfg["RUN_MODE"] = "paused"
+                fresh_cfg["_RUN_MODE_AUTOPAUSE_REASON"] = reason
+                paused_ok = save_config(fresh_cfg)
+        if paused_ok:
+            _restart_schedule_clock()
+            print("Scheduled tick: Space Thresholds unsafe — Automatic Cleanup paused "
+                  f"({reason})", flush=True)
         return
     # Nothing to delete? Don't launch a Cleanup. The Summary precheck above already
     # refreshed both filesystem capacity and media library size.

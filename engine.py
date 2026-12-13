@@ -883,8 +883,12 @@ def verify_runtime_api_health():
     # a dry-run preview. A real Cleanup (RUN_MODE "headroom") still fails closed:
     # deleting a movie while Radarr is down would let Radarr re-download it. Remove
     # Radarr's API key to skip it entirely (optional integration).
-    if (RUN_MODE == "headroom" and RADARR_OVERSEERR_SECTION_ID
-            and RADARR_URL and RADARR_API_KEY):
+    if RUN_MODE == "headroom" and RADARR_OVERSEERR_SECTION_ID:
+        if not (RADARR_URL and RADARR_API_KEY):
+            _abort_api_failure(
+                "Optional Radarr cleanup is on, but Radarr's URL or API key is missing. "
+                "Add them under Configuration, or turn the option off.",
+            )
         try:
             _radarr_json("/api/v3/system/status", timeout=6)
         except Exception as e:
@@ -3307,16 +3311,22 @@ def extract_file_path(item, quiet=False):
     for key in possible_keys:
         value = item.get(key)
         if value:
-            return resolve_under_library(value, expected_size=item_size)
+            resolved = resolve_under_library(value, expected_size=item_size)
+            if resolved is not None:
+                return resolved
 
     media_info = item.get("media_info")
     if isinstance(media_info, list):
         for media in media_info:
+            if not isinstance(media, dict):
+                continue
             for key in possible_keys:
                 value = media.get(key)
                 if value:
                     m_size = parse_int(media.get("file_size"), 0) or item_size
-                    return resolve_under_library(value, expected_size=m_size)
+                    resolved = resolve_under_library(value, expected_size=m_size)
+                    if resolved is not None:
+                        return resolved
 
     rating_key = item.get("rating_key")
     if not rating_key:
@@ -3334,24 +3344,34 @@ def extract_file_path(item, quiet=False):
     for key in possible_keys:
         value = metadata.get(key)
         if value:
-            return resolve_under_library(value, expected_size=item_size)
+            resolved = resolve_under_library(value, expected_size=item_size)
+            if resolved is not None:
+                return resolved
 
     metadata_media_info = metadata.get("media_info")
     if isinstance(metadata_media_info, list):
         for media in metadata_media_info:
+            if not isinstance(media, dict):
+                continue
             media_size = parse_int(media.get("file_size"), 0) or item_size
             for key in possible_keys:
                 value = media.get(key)
                 if value:
-                    return resolve_under_library(value, expected_size=media_size)
+                    resolved = resolve_under_library(value, expected_size=media_size)
+                    if resolved is not None:
+                        return resolved
             parts = media.get("parts")
             if isinstance(parts, list):
                 for part in parts:
+                    if not isinstance(part, dict):
+                        continue
                     part_size = parse_int(part.get("file_size"), 0) or media_size
                     for key in possible_keys:
                         value = part.get(key)
                         if value:
-                            return resolve_under_library(value, expected_size=part_size)
+                            resolved = resolve_under_library(value, expected_size=part_size)
+                            if resolved is not None:
+                                return resolved
 
     if not quiet:
         log(
@@ -3457,6 +3477,8 @@ def get_all_movies_from_tautulli():
     for section_id in section_ids:
         start = 0
         length = 1000
+        total = None
+        pages = 0
 
         while True:
             # refresh=true on the FIRST page forces Tautulli to rebuild this
@@ -3489,11 +3511,19 @@ def get_all_movies_from_tautulli():
                 row["_section_id"] = section_id
 
             raw_rows.extend(rows)
+            start += len(rows)
 
-            if len(rows) < length:
+            if isinstance(data, dict) and total is None:
+                total = parse_int(data.get("recordsFiltered"), 0) or None
+            if total is not None and start >= total:
                 break
-
-            start += length
+            if total is None and len(rows) < length:
+                break
+            pages += 1
+            if pages > 1000:
+                log(f"WARN Tautulli library fetch: section {section_id} kept returning pages "
+                    f"past {start} rows — stopping the sweep.")
+                break
 
     log(f"Tautulli returned {len(raw_rows)} total movie rows across all sections.")
 
@@ -3501,8 +3531,11 @@ def get_all_movies_from_tautulli():
     for row in raw_rows:
         row["_plex_users"] = viewers.get(str(row.get("rating_key") or "").strip(), 0)
 
-    # Deduplicate by raw file key, merging play stats
+    # Deduplicate by raw file key, merging play stats. Rows lacking any path
+    # field or rating_key stay unmerged so distinct keyless rows never collapse
+    # under seen[None].
     seen: dict = {}
+    unkeyed: list = []
 
     for row in raw_rows:
         file_key = (
@@ -3510,6 +3543,9 @@ def get_all_movies_from_tautulli():
             row.get("media_file") or row.get("location") or
             row.get("path") or row.get("rating_key")
         )
+        if not file_key:
+            unkeyed.append(dict(row))
+            continue
 
         if file_key not in seen:
             seen[file_key] = dict(row)
@@ -3535,7 +3571,7 @@ def get_all_movies_from_tautulli():
             if str(row.get("_section_id")) == str(RADARR_OVERSEERR_SECTION_ID):
                 existing["_section_id"] = RADARR_OVERSEERR_SECTION_ID
 
-    merged = list(seen.values())
+    merged = list(seen.values()) + unkeyed
     log(f"After deduplication: {len(merged)} unique movie entries.")
     return merged
 
@@ -5252,7 +5288,8 @@ def _merge_candidates_by_path(candidates: list) -> tuple[list, int]:
                 existing["video_codec"] = c.get("video_codec") or existing.get("video_codec")
             elif not existing.get("video_codec") and c.get("video_codec"):
                 existing["video_codec"] = c["video_codec"]
-            # Preserve the Radarr section_id and TMDB ID across merges
+            # Preserve the Radarr section_id, TMDB/IMDb IDs, Jellyfin source ID,
+            # and earliest valid added_at across merges (B79).
             if str(c.get("section_id")) == str(RADARR_OVERSEERR_SECTION_ID):
                 existing["section_id"] = RADARR_OVERSEERR_SECTION_ID
             if c.get("tmdb_id") and not existing.get("tmdb_id"):
@@ -5262,6 +5299,11 @@ def _merge_candidates_by_path(candidates: list) -> tuple[list, int]:
                 if existing.get("imdb_rating") is None and c.get("imdb_rating") is not None:
                     existing["imdb_rating"] = c["imdb_rating"]
                     existing["imdb_votes"] = c.get("imdb_votes")
+            c_jf_id = c.get("_jf_source_id") or (
+                c.get("rating_key") if c.get("source") == "jellyfin" else None)
+            if c_jf_id and not existing.get("_jf_source_id"):
+                existing["_jf_source_id"] = c_jf_id
+            existing["added_at"] = _merge_added_at(existing.get("added_at"), c.get("added_at"))
     return deduped, len(candidates) - len(deduped)
 
 
@@ -5740,6 +5782,7 @@ def build_candidates():
             "rating_key": rating_key,
             "section_id": section_id,
             "source": "plex" if is_plex_row else "jellyfin",
+            "_jf_source_id": item.get("_jf_source_id") or (None if is_plex_row else rating_key),
             "tmdb_id": tmdb_id,
             "imdb_id": imdb_id,
             "imdb_rating": imdb_rating,
@@ -5759,6 +5802,7 @@ def build_candidates():
     # key dedup above couldn't match, e.g. rating_key fallback with different keys)
     candidates, duplicates_removed = _merge_candidates_by_path(candidates)
     if duplicates_removed:
+        stats["eligible"] = max(0, stats["eligible"] - duplicates_removed)
         log(f"Path dedup removed {duplicates_removed} duplicate candidate(s).")
     stats["duplicates_merged"] = duplicates_removed
 
@@ -8343,8 +8387,6 @@ def _run_gate(*, _manual_cleanup, _is_sim, daily_breach, redline_hit, immediate_
                 emit_progress(status="done", phase="done", skipped_stages=[1, 2, 3],
                               message=f"Waiting for today's scheduled run time ({DAILY_RUN_TIME}).")
                 return True
-            write_last_cleanup_date()
-
             log(
                 f"Over space limits [{trigger}] ({used_gb:.1f} GB used, "
                 f"{free_gb:.1f} GB free). Running scheduled daily cleanup."
@@ -9056,6 +9098,12 @@ def main():
     # ── Build candidates and run cleanup ────────────────────────────────────
 
     candidates, build_stats, total_scanned = build_candidates()
+    # B78: Stamp today's daily window ONLY after build_candidates() succeeds,
+    # so a transient server timeout or offline mount during candidate collection
+    # never burns the scheduled daily run window.
+    if (RUN_MODE == "headroom" and not _manual_cleanup and not _is_sim
+            and not immediate_trigger and daily_breach):
+        write_last_cleanup_date()
 
     # The library size that drives the cap comes straight from disk in
     # get_library_size_gb() (library_gb above), so it reflects the true current

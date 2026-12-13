@@ -463,6 +463,13 @@ function _runConnectionOnboardingScroll() {
   // Jump to Connections (accordion open, API-field overrides expanded) both
   // during first-run onboarding and whenever the last probe found API errors
   // — the failing fields are already highlighted by _applyConfigHealth.
+  // Record first-run visit via CSRF-protected POST instead of mutating config on GET /config.
+  if (_connectionOnboardingActive) {
+    fetch('/api/onboarding/seen', {
+      method: 'POST',
+      headers: { 'X-MediaReducer': '1' },
+    }).catch(() => {});
+  }
   if (!_connectionOnboardingActive && !_connectionErrorOnLoad) return;
   const forceConnections = _connectionOnboardingForceConnections();
   if (!_connectionErrorOnLoad && !forceConnections && window.location.hash && window.location.hash !== '#connections-section' && window.location.hash !== '#s-conn') return;
