@@ -109,6 +109,7 @@ import calendar
 import contextlib
 import datetime as _dt
 import os as _os
+import posixpath
 import gzip
 import hashlib
 import io
@@ -116,7 +117,10 @@ import json
 import re
 import shutil
 import signal
+import sys
+import threading
 import time
+import traceback
 
 
 try:
@@ -147,19 +151,7 @@ def _load_dotenv() -> None:
     """Load a .env file (next to engine.py, or MEDIAREDUCER_ENV_FILE) for a
     direct engine run; a real env var always wins. Normally the app launches
     the engine with its own env already loaded, so this is a no-op then."""
-    env_path = Path(_os.environ.get("MEDIAREDUCER_ENV_FILE") or (Path(__file__).parent / ".env"))
-    try:
-        text = env_path.read_text(encoding="utf-8")
-    except OSError:
-        return
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if key and key not in _os.environ:
-            _os.environ[key] = value.strip().strip('"').strip("'")
+    shared.load_dotenv(Path(__file__).parent)
 
 
 _load_dotenv()
@@ -524,68 +516,18 @@ def log_issue_block():
             log(f"    - ...and {extra} more (see the scan above)")
 
 
-def _find_appdata_file(base, *names):
-    """Locate one of `names` inside a mounted appdata directory, or None.
-
-    Docker images place config at the mapped folder's root, in a `config/`
-    subfolder, or a directory deeper depending on the Unraid template. Check the
-    common locations first, then do a shallow bounded search.
-    """
-    base = Path(base)
-
-    # Fast path for the expected layouts.
-    for d in (base, base / "config"):
-        for name in names:
-            p = d / name
-            try:
-                if p.exists():
-                    return p
-            except OSError:
-                pass
-
-    # Fallback for templates that mount a parent appdata directory.  Keep this
-    # intentionally shallow so we do not wander through large media/cache trees.
-    try:
-        if base.exists():
-            for root, dirs, files in _os.walk(base):
-                rel = Path(root).relative_to(base)
-                depth = len(rel.parts)
-                if depth >= 4:
-                    dirs[:] = []
-                    continue
-                for name in names:
-                    if name in files:
-                        return Path(root) / name
-    except OSError:
-        pass
-
-    return None
-
-
-def _norm_service_path(value):
-    """Normalize a Plex/Radarr path for cross-container prefix comparisons."""
-    raw = str(value or "").strip().replace("\\", "/")
-    if not raw:
-        return ""
-    raw = re.sub(r"/+", "/", raw)
-    if len(raw) > 1:
-        raw = raw.rstrip("/")
-    return raw.lower()
-
-
-def _path_under_or_same(path, root):
-    p = _norm_service_path(path)
-    r = _norm_service_path(root)
-    return bool(p and r and (p == r or p.startswith(r.rstrip("/") + "/")))
+_find_appdata_file = shared.find_appdata_file
+_norm_service_path = shared.norm_service_path
+_path_under_or_same = shared.path_under_or_same
 
 
 def _radarr_json(path, timeout=20):
     if not RADARR_URL or not RADARR_API_KEY:
         return None
-    url = f"{RADARR_URL.rstrip('/')}{path}"
+    url = shared.require_http_url(f"{RADARR_URL.rstrip('/')}{path}")
     req = urllib.request.Request(url, headers={"X-Api-Key": RADARR_API_KEY})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
+        raw = shared.read_bounded(resp).decode("utf-8")
         return json.loads(raw) if raw else None
 
 
@@ -881,8 +823,12 @@ def verify_runtime_api_health():
     # a dry-run preview. A real Cleanup (RUN_MODE "headroom") still fails closed:
     # deleting a movie while Radarr is down would let Radarr re-download it. Remove
     # Radarr's API key to skip it entirely (optional integration).
-    if (RUN_MODE == "headroom" and RADARR_OVERSEERR_SECTION_ID
-            and RADARR_URL and RADARR_API_KEY):
+    if RUN_MODE == "headroom" and RADARR_OVERSEERR_SECTION_ID:
+        if not (RADARR_URL and RADARR_API_KEY):
+            _abort_api_failure(
+                "Optional Radarr cleanup is on, but Radarr's URL or API key is missing. "
+                "Add them under Configuration, or turn the option off.",
+            )
         try:
             _radarr_json("/api/v3/system/status", timeout=6)
         except Exception as e:
@@ -1093,9 +1039,12 @@ def verify_media_path_compatibility():
 def log_blank():
     """Blank line to stdout and log file for visual separation between sections."""
     print("", flush=True)
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOGFILE, "a") as f:
-        f.write("\n")
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOGFILE, "a") as f:
+            f.write("\n")
+    except OSError:
+        pass
 
 
 def _fmt_elapsed(seconds):
@@ -1508,13 +1457,7 @@ def parse_int(value, default=0):
         return default
 
 
-def _as_list(value):
-    """Normalize API fields that may be a single dict, a list, or blank."""
-    if isinstance(value, list):
-        return value
-    if isinstance(value, dict):
-        return [value]
-    return []
+_as_list = shared.as_list
 
 
 def _protected_name_set(names):
@@ -1584,9 +1527,9 @@ def _item_provider_ids(item):
 
 def tautulli_api(cmd, **params):
     params.update({"apikey": TAUTULLI_API_KEY, "cmd": cmd})
-    url = f"{TAUTULLI_URL.rstrip('/')}/api/v2?{urllib.parse.urlencode(params)}"
+    url = shared.require_http_url(f"{TAUTULLI_URL.rstrip('/')}/api/v2?{urllib.parse.urlencode(params)}")
     with urllib.request.urlopen(url, timeout=60) as response:
-        raw = response.read().decode("utf-8")
+        raw = shared.read_bounded(response).decode("utf-8")
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
@@ -1601,17 +1544,27 @@ def tautulli_api(cmd, **params):
 
 def http_request(method, url, headers=None):
     """Generic HTTP helper for Radarr API calls (bodyless GET/DELETE)."""
+    url = shared.require_http_url(url)
     req = urllib.request.Request(url, method=method)
     if headers:
         for k, v in headers.items():
             req.add_header(k, v)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
-            return resp.status, json.loads(raw) if raw else {}
+            raw = shared.read_bounded(resp).decode("utf-8", "replace")
+            try:
+                return resp.status, json.loads(raw) if raw else {}
+            except ValueError:
+                return resp.status, {"_raw": raw[:200]}
     except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8")
-        return e.code, json.loads(raw) if raw else {}
+        try:
+            raw = shared.read_bounded(e).decode("utf-8", "replace")
+        except Exception:
+            raw = ""
+        try:
+            return e.code, json.loads(raw) if raw else {}
+        except ValueError:
+            return e.code, {"_raw": raw[:200]}
 
 
 def _movie_folder_name(path_value):
@@ -1762,17 +1715,22 @@ def resolve_under_library(path_str, expected_size=None):
         expected = 0
 
     # Already a real /library path (e.g. Plex itself points at /library) —
-    # and when nothing exists at the stated nesting, fall THROUGH to the
-    # fingerprint ladder like any other prefix: a server sharing our mount
-    # doesn't exempt its stale layout from folder+name matching.
-    if raw == str(LIBRARY_ROOT) or raw.startswith(str(LIBRARY_ROOT) + "/"):
-        rel = raw[len(str(LIBRARY_ROOT)):].lstrip("/")
+    # normalize '..' segments first and refuse any path that escapes LIBRARY_ROOT.
+    # When nothing exists at the stated nesting, fall THROUGH to the fingerprint
+    # ladder like any other prefix: a server sharing our mount doesn't exempt
+    # its stale layout from folder+name matching.
+    library_s = posixpath.normpath(str(LIBRARY_ROOT).replace("\\", "/"))
+    norm_raw = posixpath.normpath(raw)
+    if raw == library_s or raw.startswith(library_s + "/"):
+        if norm_raw != library_s and not norm_raw.startswith(library_s + "/"):
+            return None
+        rel = norm_raw[len(library_s):].lstrip("/")
         p = LIBRARY_ROOT / rel if rel else LIBRARY_ROOT
         if p.exists():
             _LAST_RESOLVE_RUNG = "prefix"
             return p
 
-    parts = [seg for seg in raw.split("/") if seg]
+    parts = [seg for seg in norm_raw.split("/") if seg and seg not in (".", "..")]
     if len(parts) < 2:
         return None
 
@@ -1820,24 +1778,28 @@ def monitored_roots():
     The subtrees under /library the script is allowed to manage. An empty
     MONITOR_DIRS is intentionally a safe no-op: manage nothing until the user
     explicitly adds at least one library path. Entries may be absolute
-    (/library/Movies) or bare names (Movies).
+    (/library/Movies) or bare names (Movies). Any '..' traversal escaping
+    LIBRARY_ROOT is rejected.
     """
+    root_s = posixpath.normpath(str(LIBRARY_ROOT).replace("\\", "/"))
+    root_name = root_s.rsplit("/", 1)[-1] or "library"
     roots = []
     for d in MONITOR_DIRS:
         s = str(d).strip().replace("\\", "/")
         if not s:
             continue
-        if s in ("/", str(LIBRARY_ROOT), "library"):
-            p = LIBRARY_ROOT
-        elif s.startswith(str(LIBRARY_ROOT) + "/"):
-            rel = s[len(str(LIBRARY_ROOT)):].strip("/")
-            p = LIBRARY_ROOT / rel
-        elif s.startswith("library/"):
-            rel = s[len("library/"):].strip("/")
-            p = LIBRARY_ROOT / rel
+        if s in ("/", root_s, root_name):
+            norm = root_s
+        elif s.startswith(root_s + "/"):
+            norm = posixpath.normpath(s)
+        elif s.startswith(root_name + "/"):
+            norm = posixpath.normpath(f"{root_s}/{s[len(root_name) + 1:]}")
         else:
-            rel = s.strip("/")
-            p = LIBRARY_ROOT / rel
+            norm = posixpath.normpath(f"{root_s}/{s.lstrip('/')}")
+        if norm != root_s and not norm.startswith(root_s + "/"):
+            continue
+        rel = norm[len(root_s):].lstrip("/")
+        p = LIBRARY_ROOT / rel if rel else LIBRARY_ROOT
         if not str(p):
             continue
         if p not in roots:
@@ -1965,30 +1927,9 @@ _MANUAL_RUN      = _os.environ.get("MEDIAREDUCER_MANUAL", "") == "1"
 
 
 def _normalize_library_path(value):
-    """
-    Normalize one Movie-Library-Paths entry to an absolute path under the
-    library root. Accepts bare names ("Movies"), root-relative, already-absolute,
-    and root selectors ("/" or the root). Returns None only for blanks.
-    """
-    root = str(LIBRARY_ROOT)
-    root_name = root.rsplit("/", 1)[-1] or "library"
-    raw = str(value or "").strip().replace("\\", "/")
-    if not raw:
-        return None
-    if raw in ("/", root, root_name):
-        return root
-    if raw.startswith(root + "/"):
-        suffix = raw[len(root) + 1:]
-    elif raw.startswith(root_name + "/"):
-        suffix = raw[len(root_name) + 1:]
-    elif raw.startswith("/"):
-        # Unknown absolute path outside the library root. Its root can't be
-        # inferred, so keep only the library folder name -> root/<name>.
-        suffix = raw.rstrip("/").split("/")[-1]
-    else:
-        suffix = raw.lstrip("/")
-    suffix = suffix.strip("/")
-    return f"{root}/{suffix}" if suffix else None
+    """Normalize one Movie-Library-Paths entry to an absolute path strictly
+    under the library root, or None for blanks / escaping '..' traversals."""
+    return shared.normalize_library_path(value, LIBRARY_ROOT)
 
 
 def _monitor_dirs_from_config(cfg):
@@ -2164,6 +2105,9 @@ def _load_config_from_file():
     # effective bool so an absent key and an explicit false compare equal.
     MOVIE_CLEANUP_ENABLED = _coerce_config_bool(_c["MOVIE_CLEANUP_ENABLED"]) if "MOVIE_CLEANUP_ENABLED" in _c else False
     _PLAN_CONFIG_RAW["MOVIE_CLEANUP_ENABLED"] = MOVIE_CLEANUP_ENABLED
+    _PLAN_CONFIG_RAW["TV_CLEANUP_ENABLED"] = (
+        _coerce_config_bool(_c["TV_CLEANUP_ENABLED"]) if "TV_CLEANUP_ENABLED" in _c else False
+    )
 
     # SCORE_BALANCE is the only scoring knob; unknown keys are ignored.
     if "SCORE_BALANCE" in _c: SCORE_BALANCE = _num("SCORE_BALANCE", _c["SCORE_BALANCE"], default=SCORE_BALANCE)
@@ -2358,7 +2302,9 @@ _PLAN_CONFIG_KEYS = (
     "HEADROOM_GB", "REDLINE_GB", "REDLINE_ONLY_MODE", "MAX_LIBRARY_GB",
     "GRACE_PERIOD_DAYS", "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES",
     "MAX_IMDB_RATING", "SCORE_BALANCE", "NEAR_TIE_PTS", "QUALITY_BIAS",
-    "MAX_STALENESS_MONTHS", "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED", "_SCORING_CURVES",
+    "MAX_STALENESS_MONTHS", "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED",
+    "TV_CLEANUP_ENABLED", "TV_SEASON_ELIGIBILITY", "TV_MAX_SEASON_EPISODES",
+    "TV_WATCH_WEIGHT", "TV_SERIES_WATCH_BUMP", "_SCORING_CURVES",
 )
 # Raw config values for those keys, captured verbatim at config load so the
 # stamp and the app compare like with like (both sides read config.json).
@@ -2459,6 +2405,7 @@ def write_plan_to_queue(planned, scheduled_count=0) -> tuple[dict, int, int, lis
         # fast path) can forget the movie in Radarr exactly like the full scan —
         # the queue carries what cleanup_radarr needs (TMDB id + Plex section).
         entry["tmdb_id"] = cand.get("tmdb_id")
+        entry["imdb_id"] = cand.get("imdb_id")
         entry["section_id"] = cand.get("section_id")
         # Picture quality, so a delete from the queue makes the same Quality
         # bias pick inside the near-tie group as the plan that marked it.
@@ -2740,9 +2687,13 @@ def _write_imdb_tsv(tsv_data: bytes) -> None:
     """Atomic tmp+replace write — a mid-write kill must never leave a
     truncated TSV behind, because a short-but-parseable dataset silently
     scores the missing titles as unrated and skews deletion order."""
-    tmp = IMDB_RATINGS_PATH.with_name(IMDB_RATINGS_PATH.name + ".tmp")
-    tmp.write_bytes(tsv_data)
-    tmp.replace(IMDB_RATINGS_PATH)
+    tmp = IMDB_RATINGS_PATH.with_name(
+        f"{IMDB_RATINGS_PATH.name}.{_os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(tsv_data)
+        tmp.replace(IMDB_RATINGS_PATH)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _abort_imdb_ratings(message, *, error_code="imdb_ratings_unavailable"):
@@ -2843,6 +2794,30 @@ def ensure_imdb_ratings():
 
     IMDB_RATINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
 
+    def _try_fetch_imdb_dataset() -> bool:
+        """Download fresh IMDb ratings from IMDB_RATINGS_URL, falling back to a
+        local title.ratings.tsv.gz in the config folder. Returns True if a new
+        TSV file was written to disk."""
+        log(f"Downloading IMDB ratings dataset from {IMDB_RATINGS_URL} ...")
+        try:
+            imdb_url = shared.require_http_url(IMDB_RATINGS_URL)
+            with urllib.request.urlopen(imdb_url, timeout=120) as resp:
+                gz_data = resp.read(_IMDB_GZ_MAX_BYTES + 1)
+            log(f"Download complete ({len(gz_data) / 1_000_000:.1f} MB). Extracting...")
+            tsv_data = _bounded_gunzip(gz_data)
+            _write_imdb_tsv(tsv_data)
+            log(f"IMDB ratings saved to {IMDB_RATINGS_PATH} ({len(tsv_data) / 1_000_000:.1f} MB).")
+            return True
+        except Exception as e:
+            record_issue("imdb_download_failed", str(e))
+            # Before giving up, fall back to a manually-provided dataset: a user
+            # whose container cannot reach the URL can drop title.ratings.tsv.gz
+            # (or the already-extracted title.ratings.tsv) into the config folder.
+            if _extract_local_imdb_gz():
+                log("Using manually-provided title.ratings.tsv.gz from the config folder.")
+                return True
+            return False
+
     # Decide whether to (re)download. This honours the Advanced → IMDb refresh
     # setting: if the local TSV is younger than refresh_days, it is reused.
     needs_download = True
@@ -2854,33 +2829,20 @@ def ensure_imdb_ratings():
         else:
             log(f"IMDB ratings file is {age_days:.1f} days old (limit={refresh_days}d), re-downloading.")
 
+    fetched = False
     if needs_download:
-        log(f"Downloading IMDB ratings dataset from {IMDB_RATINGS_URL} ...")
-        try:
-            with urllib.request.urlopen(IMDB_RATINGS_URL, timeout=120) as resp:
-                gz_data = resp.read(_IMDB_GZ_MAX_BYTES + 1)
-            log(f"Download complete ({len(gz_data) / 1_000_000:.1f} MB). Extracting...")
-            tsv_data = _bounded_gunzip(gz_data)
-            _write_imdb_tsv(tsv_data)
-            log(f"IMDB ratings saved to {IMDB_RATINGS_PATH} ({len(tsv_data) / 1_000_000:.1f} MB).")
-        except Exception as e:
-            record_issue("imdb_download_failed", str(e))
-            # Before giving up, fall back to a manually-provided dataset: a user
-            # whose container cannot reach the URL can drop title.ratings.tsv.gz
-            # (or the already-extracted title.ratings.tsv) into the config folder.
-            if _extract_local_imdb_gz():
-                log("Using manually-provided title.ratings.tsv.gz from the config folder.")
-            elif IMDB_RATINGS_PATH.exists():
-                # The copy on disk is past the configured refresh interval and
-                # the refresh failed. Deleting on stale ratings is unsafe, so
-                # this stops the run instead of quietly scoring old data.
-                age_days = (time.time() - IMDB_RATINGS_PATH.stat().st_mtime) / 86400
-                _abort_imdb_ratings(
-                    f"IMDb ratings dataset at {IMDB_RATINGS_PATH} is {age_days:.1f} days old "
-                    f"(refresh limit {refresh_days}d) and the refresh download failed. Fix the "
-                    "download or place a fresh title.ratings.tsv.gz in the config folder, then "
-                    "run again."
-                )
+        fetched = _try_fetch_imdb_dataset()
+        if not fetched and IMDB_RATINGS_PATH.exists():
+            # The copy on disk is past the configured refresh interval and
+            # the refresh failed. Deleting on stale ratings is unsafe, so
+            # this stops the run instead of quietly scoring old data.
+            age_days = (time.time() - IMDB_RATINGS_PATH.stat().st_mtime) / 86400
+            _abort_imdb_ratings(
+                f"IMDb ratings dataset at {IMDB_RATINGS_PATH} is {age_days:.1f} days old "
+                f"(refresh limit {refresh_days}d) and the refresh download failed. Fix the "
+                "download or place a fresh title.ratings.tsv.gz in the config folder, then "
+                "run again."
+            )
 
     if not IMDB_RATINGS_PATH.exists():
         _abort_imdb_ratings(
@@ -2890,11 +2852,32 @@ def ensure_imdb_ratings():
         )
 
     # Load TSV: tconst 	 averageRating 	 numVotes
+    # B3: If a "fresh" on-disk TSV is corrupt/unreadable or has zero usable rows
+    # (and we haven't already tried fetching this run), treat it like a stale copy
+    # and try download -> local .gz fallback before aborting.
     log("Loading IMDB ratings into memory...")
-    try:
-        ratings = _load_imdb_ratings_from_disk()
-    except Exception as e:
-        record_issue("imdb_load_failed", str(e))
+    ratings = None
+    load_err = None
+    for attempt in range(2):
+        try:
+            ratings = _load_imdb_ratings_from_disk()
+            load_err = None
+            if ratings:
+                break
+        except Exception as e:
+            ratings = None
+            load_err = e
+        if attempt == 0 and not fetched:
+            log(f"WARN: local IMDb ratings file at {IMDB_RATINGS_PATH} was "
+                + (f"unreadable ({load_err})" if load_err else "empty (zero usable rows)")
+                + " — attempting fresh download / local .gz fallback...")
+            if _try_fetch_imdb_dataset():
+                fetched = True
+                continue
+        break
+
+    if load_err is not None:
+        record_issue("imdb_load_failed", str(load_err))
         _abort_imdb_ratings(
             f"IMDb ratings file at {IMDB_RATINGS_PATH} could not be loaded. "
             "Simulation/live cleanup requires IMDb ratings data."
@@ -2921,11 +2904,12 @@ def plex_request(path, timeout=15):
     if not PLEX_URL or not PLEX_TOKEN:
         return None, None
     sep = "&" if "?" in path else "?"
-    url = f"{PLEX_URL.rstrip('/')}{path}{sep}X-Plex-Token={PLEX_TOKEN}"
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    url = f"{PLEX_URL.rstrip('/')}{path}{sep}X-Plex-Token={urllib.parse.quote(str(PLEX_TOKEN), safe='')}"
     try:
+        url = shared.require_http_url(url)
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+            return resp.status, json.loads(shared.read_bounded(resp).decode("utf-8"))
     except Exception as e:
         log(f"WARN Plex API error | path={path} | error={e}")
         return None, None
@@ -2986,7 +2970,8 @@ def fetch_protected_paths():
     wanted = _protected_name_set(PROTECTED_COLLECTIONS)
     paths, keys, imdb_ids, tmdb_ids, matched = set(), set(), set(), set(), set()
     for section_id in section_ids:
-        status, data = plex_request(f"/library/sections/{section_id}/collections")
+        sec_q = urllib.parse.quote(str(section_id), safe="")
+        status, data = plex_request(f"/library/sections/{sec_q}/collections")
         if not status or status != 200 or not data:
             _abort_api_failure("Plex stopped answering while checking protected collections. Nothing "
                                "was deleted. Check that Plex is running, then run again.",
@@ -3001,7 +2986,8 @@ def fetch_protected_paths():
             if not coll_key:
                 continue
             matched.add(str(coll.get("title")))
-            status2, data2 = plex_request(f"/library/collections/{coll_key}/children")
+            coll_q = urllib.parse.quote(str(coll_key), safe="")
+            status2, data2 = plex_request(f"/library/collections/{coll_q}/children")
             if not status2 or status2 != 200 or not data2:
                 _abort_api_failure(
                     "Plex stopped answering while checking protected collections. Nothing "
@@ -3017,20 +3003,23 @@ def fetch_protected_paths():
                 item_imdbs, item_tmdbs = _item_provider_ids(item)
                 imdb_ids |= item_imdbs
                 tmdb_ids |= item_tmdbs
-                if not item_paths and rk:
-                    # Some Plex versions omit Media/Part in the collection listing;
-                    # fetch the item directly to get its file path.
-                    s3, d3 = plex_request(f"/library/metadata/{rk}")
+                if (not item_paths or (not item_imdbs and not item_tmdbs)) and rk:
+                    # Some Plex versions omit Media/Part or Guid in the collection listing;
+                    # fetch the item directly to get its file path and provider IDs.
+                    rk_q = urllib.parse.quote(str(rk), safe="")
+                    s3, d3 = plex_request(f"/library/metadata/{rk_q}")
                     if s3 != 200 or not d3:
-                        _abort_api_failure("Plex stopped answering while checking protected collections. Nothing "
-                                           "was deleted. Check that Plex is running, then run again.",
-                                           detail=f"ratingKey={rk} status={s3}")
-                    md = _as_list((d3.get("MediaContainer") or {}).get("Metadata"))
-                    for m in md:
-                        item_paths |= _plex_item_paths(m)
-                        item_imdbs, item_tmdbs = _item_provider_ids(m)
-                        imdb_ids |= item_imdbs
-                        tmdb_ids |= item_tmdbs
+                        if not item_paths:
+                            _abort_api_failure("Plex stopped answering while checking protected collections. Nothing "
+                                               "was deleted. Check that Plex is running, then run again.",
+                                               detail=f"ratingKey={rk} status={s3}")
+                    else:
+                        md = _as_list((d3.get("MediaContainer") or {}).get("Metadata"))
+                        for m in md:
+                            item_paths |= _plex_item_paths(m)
+                            item_imdbs, item_tmdbs = _item_provider_ids(m)
+                            imdb_ids |= item_imdbs
+                            tmdb_ids |= item_tmdbs
                 paths |= item_paths
 
     if matched:
@@ -3066,10 +3055,11 @@ def fetch_protected_paths():
 def radarr_lookup_movie(tmdb_id, title):
     """Find a Radarr movie by TMDB ID, aborting on API failures."""
     headers = {"X-Api-Key": RADARR_API_KEY}
+    tmdb_q = urllib.parse.quote(str(tmdb_id), safe="")
     try:
         status, data = http_request(
             "GET",
-            f"{RADARR_URL.rstrip('/')}/api/v3/movie?tmdbId={tmdb_id}",
+            f"{RADARR_URL.rstrip('/')}/api/v3/movie?tmdbId={tmdb_q}",
             headers=headers,
         )
     except Exception as e:
@@ -3102,10 +3092,11 @@ def radarr_delete(tmdb_id, title, movie=None):
     headers = {"X-Api-Key": RADARR_API_KEY}
 
     if movie is None:
+        tmdb_q = urllib.parse.quote(str(tmdb_id), safe="")
         try:
             status, data = http_request(
                 "GET",
-                f"{RADARR_URL.rstrip('/')}/api/v3/movie?tmdbId={tmdb_id}",
+                f"{RADARR_URL.rstrip('/')}/api/v3/movie?tmdbId={tmdb_q}",
                 headers=headers,
             )
         except Exception as e:
@@ -3130,9 +3121,10 @@ def radarr_delete(tmdb_id, title, movie=None):
         return False
 
     try:
+        rid_q = urllib.parse.quote(str(radarr_id), safe="")
         del_status, _ = http_request(
             "DELETE",
-            f"{RADARR_URL.rstrip('/')}/api/v3/movie/{radarr_id}?deleteFiles=false&addImportExclusion=false",
+            f"{RADARR_URL.rstrip('/')}/api/v3/movie/{rid_q}?deleteFiles=false&addImportExclusion=false",
             headers=headers,
         )
     except Exception as e:
@@ -3253,16 +3245,22 @@ def extract_file_path(item, quiet=False):
     for key in possible_keys:
         value = item.get(key)
         if value:
-            return resolve_under_library(value, expected_size=item_size)
+            resolved = resolve_under_library(value, expected_size=item_size)
+            if resolved is not None:
+                return resolved
 
     media_info = item.get("media_info")
     if isinstance(media_info, list):
         for media in media_info:
+            if not isinstance(media, dict):
+                continue
             for key in possible_keys:
                 value = media.get(key)
                 if value:
                     m_size = parse_int(media.get("file_size"), 0) or item_size
-                    return resolve_under_library(value, expected_size=m_size)
+                    resolved = resolve_under_library(value, expected_size=m_size)
+                    if resolved is not None:
+                        return resolved
 
     rating_key = item.get("rating_key")
     if not rating_key:
@@ -3280,24 +3278,34 @@ def extract_file_path(item, quiet=False):
     for key in possible_keys:
         value = metadata.get(key)
         if value:
-            return resolve_under_library(value, expected_size=item_size)
+            resolved = resolve_under_library(value, expected_size=item_size)
+            if resolved is not None:
+                return resolved
 
     metadata_media_info = metadata.get("media_info")
     if isinstance(metadata_media_info, list):
         for media in metadata_media_info:
+            if not isinstance(media, dict):
+                continue
             media_size = parse_int(media.get("file_size"), 0) or item_size
             for key in possible_keys:
                 value = media.get(key)
                 if value:
-                    return resolve_under_library(value, expected_size=media_size)
+                    resolved = resolve_under_library(value, expected_size=media_size)
+                    if resolved is not None:
+                        return resolved
             parts = media.get("parts")
             if isinstance(parts, list):
                 for part in parts:
+                    if not isinstance(part, dict):
+                        continue
                     part_size = parse_int(part.get("file_size"), 0) or media_size
                     for key in possible_keys:
                         value = part.get(key)
                         if value:
-                            return resolve_under_library(value, expected_size=part_size)
+                            resolved = resolve_under_library(value, expected_size=part_size)
+                            if resolved is not None:
+                                return resolved
 
     if not quiet:
         log(
@@ -3403,6 +3411,8 @@ def get_all_movies_from_tautulli():
     for section_id in section_ids:
         start = 0
         length = 1000
+        total = None
+        pages = 0
 
         while True:
             # refresh=true on the FIRST page forces Tautulli to rebuild this
@@ -3435,11 +3445,19 @@ def get_all_movies_from_tautulli():
                 row["_section_id"] = section_id
 
             raw_rows.extend(rows)
+            start += len(rows)
 
-            if len(rows) < length:
+            if isinstance(data, dict) and total is None:
+                total = parse_int(data.get("recordsFiltered"), 0) or None
+            if total is not None and start >= total:
                 break
-
-            start += length
+            if total is None and len(rows) < length:
+                break
+            pages += 1
+            if pages > 1000:
+                log(f"WARN Tautulli library fetch: section {section_id} kept returning pages "
+                    f"past {start} rows — stopping the sweep.")
+                break
 
     log(f"Tautulli returned {len(raw_rows)} total movie rows across all sections.")
 
@@ -3447,8 +3465,11 @@ def get_all_movies_from_tautulli():
     for row in raw_rows:
         row["_plex_users"] = viewers.get(str(row.get("rating_key") or "").strip(), 0)
 
-    # Deduplicate by raw file key, merging play stats
+    # Deduplicate by raw file key, merging play stats. Rows lacking any path
+    # field or rating_key stay unmerged so distinct keyless rows never collapse
+    # under seen[None].
     seen: dict = {}
+    unkeyed: list = []
 
     for row in raw_rows:
         file_key = (
@@ -3456,6 +3477,9 @@ def get_all_movies_from_tautulli():
             row.get("media_file") or row.get("location") or
             row.get("path") or row.get("rating_key")
         )
+        if not file_key:
+            unkeyed.append(dict(row))
+            continue
 
         if file_key not in seen:
             seen[file_key] = dict(row)
@@ -3481,7 +3505,7 @@ def get_all_movies_from_tautulli():
             if str(row.get("_section_id")) == str(RADARR_OVERSEERR_SECTION_ID):
                 existing["_section_id"] = RADARR_OVERSEERR_SECTION_ID
 
-    merged = list(seen.values())
+    merged = list(seen.values()) + unkeyed
     log(f"After deduplication: {len(merged)} unique movie entries.")
     return merged
 
@@ -3517,14 +3541,14 @@ def _jellyfin_request(path, params=None, timeout=30):
     if not base:
         raise RuntimeError("JELLYFIN_URL is not configured.")
     query = ("?" + urllib.parse.urlencode(params)) if params else ""
-    url = f"{base}/{path.lstrip('/')}{query}"
+    url = shared.require_http_url(f"{base}/{path.lstrip('/')}{query}")
     req = urllib.request.Request(url, headers={
         "Authorization": f'MediaBrowser Token="{JELLYFIN_API_KEY}"',
         "X-Emby-Token": JELLYFIN_API_KEY,
         "Accept": "application/json",
     })
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
+        raw = shared.read_bounded(resp).decode("utf-8")
     try:
         return json.loads(raw) if raw else {}
     except json.JSONDecodeError:
@@ -3577,10 +3601,12 @@ def _jellyfin_boxset_children(box_id, user_id):
     BoxSet membership enumeration is inconsistent across Jellyfin versions: the
     admin `/Items?ParentId=` endpoint returns nothing for BoxSets on many builds,
     while the user-scoped `/Users/{uid}/Items?ParentId=` endpoint is reliable. We
-    try several forms and UNION whatever each returns — for deletion safety it is
-    better to over-protect than to silently miss a member. Some endpoints return
-    wrapper/list entries instead of the base movie ID, so resolved paths are
-    returned too and matched against the same /library path used for deletion.
+    try several forms across EVERY user account (a restricted/kids users[0] can
+    hide R-rated or library-restricted items) and UNION whatever each returns —
+    for deletion safety it is better to over-protect than to silently miss a
+    member. Some endpoints return wrapper/list entries instead of the base movie
+    ID, so resolved paths are returned too and matched against the same /library
+    path used for deletion.
     """
     ids = set()
     paths = set()
@@ -3588,13 +3614,21 @@ def _jellyfin_boxset_children(box_id, user_id):
     tmdb_ids = set()
     attempts = []
     fields = "Path,MediaSources,ProviderIds"
-    if user_id:
-        attempts.append((f"Collections/{box_id}/Items",
-                         {"UserId": user_id, "IncludeItemTypes": "Movie", "Fields": fields}))
-        attempts.append((f"Users/{user_id}/Items",
+    if isinstance(user_id, (list, tuple, set)):
+        user_ids = [u for u in user_id if u]
+    elif user_id:
+        user_ids = [user_id]
+    else:
+        user_ids = []
+    box_q = urllib.parse.quote(str(box_id), safe="")
+    for uid in user_ids:
+        uid_q = urllib.parse.quote(str(uid), safe="")
+        attempts.append((f"Collections/{box_q}/Items",
+                         {"UserId": uid, "IncludeItemTypes": "Movie", "Fields": fields}))
+        attempts.append((f"Users/{uid_q}/Items",
                          {"ParentId": box_id, "Recursive": "true", "IncludeItemTypes": "Movie", "Fields": fields}))
-        attempts.append((f"Users/{user_id}/Items", {"ParentId": box_id, "Fields": fields}))
-    attempts.append((f"Collections/{box_id}/Items",
+        attempts.append((f"Users/{uid_q}/Items", {"ParentId": box_id, "Fields": fields}))
+    attempts.append((f"Collections/{box_q}/Items",
                      {"IncludeItemTypes": "Movie", "Fields": fields}))
     attempts.append(("Items",
                      {"ParentId": box_id, "Recursive": "true", "IncludeItemTypes": "Movie", "Fields": fields}))
@@ -3603,6 +3637,8 @@ def _jellyfin_boxset_children(box_id, user_id):
     query_errors = []
     _noted_405 = set()
     for path, params in attempts:
+        if path in _noted_405:
+            continue
         try:
             children = (_jellyfin_request(path, params) or {}).get("Items", [])
         except Exception as e:
@@ -3660,42 +3696,44 @@ def _jellyfin_protected_items():
     if not wanted:
         return set(), set(), set(), set()
 
-    # A user id makes both BoxSet listing and child enumeration reliable across
-    # Jellyfin versions (admin-scope /Items is flaky for BoxSets).
+    # Enumerate across ALL users + admin /Items so a restricted or kids users[0]
+    # can never silently hide a BoxSet or its restricted movies.
     try:
         users = list(_jellyfin_user_ids())
     except Exception as e:
         _abort_api_failure("Jellyfin stopped answering while checking protected collections. "
                            "Nothing was deleted. Check that Jellyfin is running, then run again.",
                            detail=f"listing users: {e}")
-    user_id = users[0] if users else None
-    log(f"Jellyfin protection: wanted={sorted(wanted)} | users={len(users)} | using user_id={user_id or 'none'}")
+    log(f"Jellyfin protection: wanted={sorted(wanted)} | users={len(users)}")
 
-    # List collections; user-scoped first (reliable), admin form as fallback.
-    boxsets, used_path = [], None
+    boxsets_by_id: dict = {}
+    used_paths = []
     listing_errors = []
     listing_attempts = 0
-    for path in ([f"Users/{user_id}/Items"] if user_id else []) + ["Items"]:
+    for path in [f"Users/{uid}/Items" for uid in users] + ["Items"]:
         try:
             listing_attempts += 1
-            boxsets = (_jellyfin_request(path, {
+            found_boxes = (_jellyfin_request(path, {
                 "IncludeItemTypes": "BoxSet",
                 "Recursive": "true",
             }) or {}).get("Items", [])
         except Exception as e:
             log(f"WARN Jellyfin protection: BoxSet listing via {path} failed: {e}")
             listing_errors.append(f"{path}: {e}")
-            boxsets = []
-        if boxsets:
-            used_path = path
-            break
-    if not boxsets and listing_attempts > 0 and len(listing_errors) >= listing_attempts:
+            continue
+        if found_boxes:
+            used_paths.append(path)
+            for bs in found_boxes:
+                if isinstance(bs, dict) and bs.get("Id"):
+                    boxsets_by_id.setdefault(str(bs["Id"]), bs)
+    if not boxsets_by_id and listing_attempts > 0 and len(listing_errors) >= listing_attempts:
         _abort_api_failure(
             "Jellyfin stopped answering while checking protected collections. Nothing was "
             "deleted. Check that Jellyfin is running, then run again.",
             detail=f"listing collections: {'; '.join(listing_errors[:3])}",
         )
-    log(f"Jellyfin protection: found {len(boxsets)} collection(s) via {used_path or 'n/a'}: "
+    boxsets = list(boxsets_by_id.values())
+    log(f"Jellyfin protection: found {len(boxsets)} collection(s) via {', '.join(used_paths) or 'n/a'}: "
         f"{sorted(str(b.get('Name')) for b in boxsets)[:20]}")
 
     protected_ids = set()
@@ -3706,7 +3744,7 @@ def _jellyfin_protected_items():
     for bs in boxsets:
         if str(bs.get("Name", "")).strip().lower() in wanted and bs.get("Id"):
             log(f"Jellyfin protection: matched collection '{bs.get('Name')}' (id={bs.get('Id')}) — enumerating members:")
-            child_ids, child_paths, child_imdbs, child_tmdbs = _jellyfin_boxset_children(bs["Id"], user_id)
+            child_ids, child_paths, child_imdbs, child_tmdbs = _jellyfin_boxset_children(bs["Id"], users)
             matched.add(bs.get("Name"))
             protected_ids |= child_ids
             protected_paths |= child_paths
@@ -3863,8 +3901,10 @@ def get_all_movies_from_jellyfin():
                 continue
             ud = item.get("UserData") or {}
             user_plays = parse_int(ud.get("PlayCount"), 0)
+            if ud.get("Played") and user_plays <= 0:
+                user_plays = 1
             row["play_count"] = parse_int(row["play_count"], 0) + user_plays
-            if user_plays > 0 or ud.get("Played"):
+            if user_plays > 0:
                 row["_jf_users"] = parse_int(row.get("_jf_users"), 0) + 1
             if ud.get("IsFavorite"):
                 row["_jf_favorite"] = True
@@ -3966,19 +4006,20 @@ def _match_keys(raw_path, size=0):
 
 
 def _make_protection_check(plex_paths, plex_keys, plex_tmdb,
-                           jf_ids, jf_paths, jf_tmdb, favorite_paths):
+                           jf_ids, jf_paths, jf_tmdb, favorite_paths,
+                           plex_imdb=None, jf_imdb=None):
     """Build a robust protected(key, entry, snap) -> bool test for the no-rescan
     delete/upkeep paths.
 
     The full scan matches protection on a SET of keys (the as-built /library path,
     its symlink-resolved form, and a lowercased relative key — see _match_keys)
-    PLUS the Plex rating_key, Jellyfin item id, and TMDB id. A single exact-path
+    PLUS the Plex rating_key, Jellyfin item id, IMDb id, and TMDB id. A single exact-path
     match would miss the SAME physical file reached through a different mount,
     symlink, or case — the normal dual-server / Unraid-user-share case — and could
     delete a protected or favorited movie whose queue-key path form differs from
     the freshly-fetched protection path. Mirror
     the full scan here: any shared _match_keys key, or a matching rating_key /
-    Jellyfin id / TMDB id carried on the queue entry + snapshot row, is protected.
+    Jellyfin id / IMDb id / TMDB id carried on the queue entry + snapshot row, is protected.
     Over-matching only ever spares a movie, so it errs toward NOT deleting."""
     match_keys = set()
     for p in set(plex_paths or ()) | set(jf_paths or ()) | set(favorite_paths or ()):
@@ -3986,6 +4027,7 @@ def _make_protection_check(plex_paths, plex_keys, plex_tmdb,
     rating_keys = {str(k).strip() for k in (plex_keys or ()) if str(k).strip()}
     jf_item_ids = {str(k).strip() for k in (jf_ids or ()) if str(k).strip()}
     tmdb_ids = {str(t).strip() for t in (set(plex_tmdb or ()) | set(jf_tmdb or ())) if str(t).strip()}
+    imdb_ids = {_norm_id(i) for i in (set(plex_imdb or ()) | set(jf_imdb or ())) if _norm_id(i)}
 
     def protected(key, entry=None, snap=None) -> bool:
         if _match_keys(key) & match_keys:
@@ -4001,7 +4043,8 @@ def _make_protection_check(plex_paths, plex_keys, plex_tmdb,
         tmdb = str(entry.get("tmdb_id") or snap.get("tmdb_id") or "").strip()
         if tmdb and tmdb in tmdb_ids:
             return True
-        return False
+        imdb = _norm_id(entry.get("imdb_id") or snap.get("imdb_id"))
+        return bool(imdb and imdb in imdb_ids)
     return protected
 
 
@@ -4279,7 +4322,10 @@ def _fresh_watch_data(source_ids) -> dict:
                     continue
                 seen.add(jid)
                 ud = item.get("UserData") or {}
-                a["play_count"] += parse_int(ud.get("PlayCount"), 0)   # summed across users, like the full scan
+                user_plays = parse_int(ud.get("PlayCount"), 0)
+                if ud.get("Played") and user_plays <= 0:
+                    user_plays = 1
+                a["play_count"] += user_plays   # summed across users, like the full scan
                 if ud.get("IsFavorite"):
                     a["favorite"] = True
                 lp = _jellyfin_date_to_epoch(ud.get("LastPlayedDate"))
@@ -4329,12 +4375,17 @@ def _fresh_retention_score(snap, fresh_by_id, now):
     Returns (score, verified, eff_plays, eff_last, favorite) — the belt watch
     values ride along so the caller can persist them back to the cache; verified
     is False when no id could be read (caller keeps the movie's last-scan verdict)."""
+    known_plays = parse_int(snap.get("plays"), 0)
+    known_last = parse_int(snap.get("last_played"), 0)
     eff_plays, eff_last, favorite, verified = _belt_watch(snap, fresh_by_id)
+    eff_users = parse_int(snap.get("users"), 0)
+    if eff_plays > known_plays or eff_last > known_last:
+        eff_users = max(eff_users, 1)
     rec = {
         "total_play_count":        eff_plays,
         "last_played_at":          eff_last,
         "added_at":                snap.get("added_at"),
-        "distinct_users_watched":  snap.get("users"),
+        "distinct_users_watched":  eff_users,
         "imdb_rating":             snap.get("rating"),
         "imdb_num_votes":          snap.get("votes"),
     }
@@ -4627,7 +4678,7 @@ def _snapshot_entry(title, year, rating, votes, plays, users,
                     last_played, added_at, size_bytes,
                     protected=False, favorite=False, excluded=False,
                     source_id=None, jf_source_id=None,
-                    tmdb_id=None, section_id=None, path=None,
+                    tmdb_id=None, imdb_id=None, section_id=None, path=None,
                     resolution=None, bitrate=0, video_codec=None,
                     hardlinked=False) -> dict:
     return {
@@ -4674,6 +4725,7 @@ def _snapshot_entry(title, year, rating, votes, plays, users,
         # forget the movie in Radarr without a rescan (untyped in the DB → the
         # exact int-or-str the API returned round-trips).
         "tmdb_id": tmdb_id,
+        "imdb_id": _norm_id(imdb_id) or None,
         "section_id": section_id,
         # Picture quality, for the Quality bias pick inside the near-tie group:
         # a plan rebuilt from the snapshot has to rank files the way the scan
@@ -5168,7 +5220,8 @@ def _merge_candidates_by_path(candidates: list) -> tuple[list, int]:
                 existing["video_codec"] = c.get("video_codec") or existing.get("video_codec")
             elif not existing.get("video_codec") and c.get("video_codec"):
                 existing["video_codec"] = c["video_codec"]
-            # Preserve the Radarr section_id and TMDB ID across merges
+            # Preserve the Radarr section_id, TMDB/IMDb IDs, Jellyfin source ID,
+            # and earliest valid added_at across merges (B79).
             if str(c.get("section_id")) == str(RADARR_OVERSEERR_SECTION_ID):
                 existing["section_id"] = RADARR_OVERSEERR_SECTION_ID
             if c.get("tmdb_id") and not existing.get("tmdb_id"):
@@ -5178,6 +5231,11 @@ def _merge_candidates_by_path(candidates: list) -> tuple[list, int]:
                 if existing.get("imdb_rating") is None and c.get("imdb_rating") is not None:
                     existing["imdb_rating"] = c["imdb_rating"]
                     existing["imdb_votes"] = c.get("imdb_votes")
+            c_jf_id = c.get("_jf_source_id") or (
+                c.get("rating_key") if c.get("source") == "jellyfin" else None)
+            if c_jf_id and not existing.get("_jf_source_id"):
+                existing["_jf_source_id"] = c_jf_id
+            existing["added_at"] = _merge_added_at(existing.get("added_at"), c.get("added_at"))
     return deduped, len(candidates) - len(deduped)
 
 
@@ -5360,8 +5418,12 @@ def build_candidates():
     if USE_PLEX:
         with timed_step("Protected collections checked"):
             plex_protected_paths, plex_protected_keys, plex_protected_imdb_ids, plex_protected_tmdb_ids = fetch_protected_paths()
+            plex_protected_match_keys = set()
+            for _pp in plex_protected_paths:
+                plex_protected_match_keys.update(_match_keys(_pp))
     else:
         plex_protected_paths, plex_protected_keys, plex_protected_imdb_ids, plex_protected_tmdb_ids = None, None, None, None
+        plex_protected_match_keys = None
     # ─────────────────────────────────────────────────────────────────────────
 
     try:
@@ -5496,7 +5558,7 @@ def build_candidates():
             # movie with tmdb_id=None would store protected='' rather than
             # False. Falsy either way, but the cache holds real booleans.
             plex_protected = bool(
-                (resolved_path in plex_protected_paths) or (
+                (_match_keys(resolved_path) & plex_protected_match_keys) or (
                     is_plex_row and str(rating_key) in plex_protected_keys
                 ) or (
                     _norm_id(imdb_id) and _norm_id(imdb_id) in plex_protected_imdb_ids
@@ -5563,7 +5625,7 @@ def build_candidates():
             item.get("last_played"), item.get("added_at"), _snap_size,
             protected=protected, favorite=jf_favorite,
             source_id=rating_key, jf_source_id=item.get("_jf_source_id"),
-            tmdb_id=tmdb_id, section_id=section_id,
+            tmdb_id=tmdb_id, imdb_id=imdb_id, section_id=section_id,
             path=_snap_key, resolution=item.get("video_resolution"),
             bitrate=item.get("bitrate"), video_codec=item.get("video_codec"),
             hardlinked=_snap_linked)
@@ -5652,6 +5714,7 @@ def build_candidates():
             "rating_key": rating_key,
             "section_id": section_id,
             "source": "plex" if is_plex_row else "jellyfin",
+            "_jf_source_id": item.get("_jf_source_id") or (None if is_plex_row else rating_key),
             "tmdb_id": tmdb_id,
             "imdb_id": imdb_id,
             "imdb_rating": imdb_rating,
@@ -5671,6 +5734,7 @@ def build_candidates():
     # key dedup above couldn't match, e.g. rating_key fallback with different keys)
     candidates, duplicates_removed = _merge_candidates_by_path(candidates)
     if duplicates_removed:
+        stats["eligible"] = max(0, stats["eligible"] - duplicates_removed)
         log(f"Path dedup removed {duplicates_removed} duplicate candidate(s).")
     stats["duplicates_merged"] = duplicates_removed
 
@@ -5745,6 +5809,7 @@ def build_candidates():
             source_id=c.get("rating_key") or _prev.get("source_id"),
             jf_source_id=c.get("_jf_source_id") or _prev.get("jf_source_id"),
             tmdb_id=c.get("tmdb_id") or _prev.get("tmdb_id"),
+            imdb_id=c.get("imdb_id") or _prev.get("imdb_id"),
             section_id=c.get("section_id") or _prev.get("section_id"),
             path=_key, resolution=c.get("resolution"), bitrate=c.get("bitrate"),
             video_codec=c.get("video_codec"))
@@ -5822,7 +5887,7 @@ def score_and_rank_candidates(candidates):
         if movie_key in ("", "imdb:"):
             continue
         dup_groups.setdefault(movie_key, []).append(i)
-    for movie_key, all_slots in dup_groups.items():
+    for all_slots in dup_groups.values():
         if len(all_slots) < 2:
             continue
         # Slots are in score order; copies join the reorder only while they
@@ -6310,15 +6375,16 @@ def _refresh_snapshot_protection(rows) -> None:
     and re-admits it to the eligible queue. Fails closed: fetch_protected_paths /
     _jellyfin_* raise if a needed server is unreachable, so the caller flags the
     connection rather than reconciling against stale protection."""
-    p_paths, p_keys, p_tmdb = set(), set(), set()
+    p_paths, p_keys, p_imdb, p_tmdb = set(), set(), set(), set()
     if USE_PLEX:
-        p_paths, p_keys, _p_imdb, p_tmdb = fetch_protected_paths()
-    jf_ids, jf_paths, jf_tmdb = set(), set(), set()
+        p_paths, p_keys, p_imdb, p_tmdb = fetch_protected_paths()
+    jf_ids, jf_paths, jf_imdb, jf_tmdb = set(), set(), set(), set()
     if USE_JELLYFIN:
-        jf_ids, jf_paths, _jf_imdb, jf_tmdb = _jellyfin_protected_items()
+        jf_ids, jf_paths, jf_imdb, jf_tmdb = _jellyfin_protected_items()
     favorite_paths = _jellyfin_favorite_paths()   # {} unless Jellyfin + favorites protection
     is_protected = _make_protection_check(p_paths, p_keys, p_tmdb,
-                                          jf_ids, jf_paths, jf_tmdb, set())
+                                          jf_ids, jf_paths, jf_tmdb, set(),
+                                          plex_imdb=p_imdb, jf_imdb=jf_imdb)
     is_favorite = _make_protection_check(set(), set(), set(), set(), set(), set(), favorite_paths)
 
     for r in rows:
@@ -6356,7 +6422,7 @@ def _candidate_from_snapshot_row(row, key_by_resolved=None):
         "section_id": row.get("section_id"),
         "source": "jellyfin" if src.startswith("jf:") else "plex",
         "tmdb_id": row.get("tmdb_id"),
-        "imdb_id": None,
+        "imdb_id": row.get("imdb_id"),
         "imdb_rating": row.get("rating"),
         "imdb_votes": row.get("votes"),
         "release_year": row.get("year"),
@@ -6478,6 +6544,16 @@ def reconcile_from_snapshot(trigger="config change", *, refetch_protection=False
             f"(scanned: {_snap_dirs or 'none'} | now: {sorted(str(d) for d in (MONITOR_DIRS or [])) or 'none'})")
         return
 
+    # B39: A snapshot built when IMDb was unused (SCORE_BALANCE=0 and no cutoff)
+    # stores rating=None on every movie. Reconciling from it once IMDb is enabled
+    # would drop 100% of movies as no_imdb_data, wipe delay clocks, stamp an empty
+    # plan current, and hand 100% of the pool deficit to TV. Refuse and ask for Simulate.
+    if imdb_dataset_needed() and not any(r.get("rating") is not None for r in rows):
+        log(f"Reconcile [{trigger}]: the stored library snapshot has no IMDb ratings "
+            "(it was built with IMDb unused), so IMDb scoring/filtering cannot be applied "
+            "without a fresh scan — run Simulate.")
+        return
+
     if refetch_protection:
         _refresh_snapshot_protection(rows)   # raises if a needed server is unreachable
 
@@ -6541,7 +6617,7 @@ def reconcile_from_snapshot(trigger="config change", *, refetch_protection=False
         f"{0 if redline_only else would_count} marked to the current target — no rescan.")
 
 
-def _revalidate_pending_marks(daily_deficit_bytes: int = 0) -> None:
+def _revalidate_pending_marks(daily_deficit_bytes: int = 0, *, persist_watch_updates: bool = True) -> None:
     """The summary's marked-queue maintenance, run three ways with identical cache
     effects: the 15-minute Summary tick, before a manual Cleanup's delete, and a
     Debug Cleanup (which does this same upkeep, then only PREVIEWS deletions).
@@ -6581,17 +6657,20 @@ def _revalidate_pending_marks(daily_deficit_bytes: int = 0) -> None:
             store.pop(key)
             gone_paths.add(key)
             changed = True
+    join = _snapshot_by_store_key(store)
     try:
-        plex_paths, plex_keys, _plex_imdb, plex_tmdb = fetch_protected_paths()
-        jf_ids, jf_paths, _jf_imdb, jf_tmdb = _jellyfin_protected_items()
-        # Robust match (path SET + tmdb), not an exact path string; else a
-        # newly-protected movie whose queue path differs by symlink/mount/case
-        # is never dropped from the queue.
+        plex_paths, plex_keys, plex_imdb, plex_tmdb = fetch_protected_paths()
+        jf_ids, jf_paths, jf_imdb, jf_tmdb = _jellyfin_protected_items()
+        jf_favorites = _jellyfin_favorite_paths()
+        # Robust match (path SET + rating_key/jf_id/imdb/tmdb + favorites), not
+        # an exact path string; else a newly-protected or newly-favorited movie
+        # whose queue path differs by symlink/mount/case is never dropped.
         is_protected = _make_protection_check(plex_paths, plex_keys, plex_tmdb,
-                                              jf_ids, jf_paths, jf_tmdb, set())
+                                              jf_ids, jf_paths, jf_tmdb, jf_favorites,
+                                              plex_imdb=plex_imdb, jf_imdb=jf_imdb)
         for key in list(store):
-            if is_protected(key, store[key] if isinstance(store[key], dict) else None):
-                entry = store[key]
+            entry = store[key] if isinstance(store[key], dict) else None
+            if is_protected(key, entry, join.get(key)):
                 log(f"Unmarked (protected now): {(entry.get('title') if isinstance(entry, dict) else None) or key}")
                 store.pop(key)
                 changed = True
@@ -6642,9 +6721,11 @@ def _revalidate_pending_marks(daily_deficit_bytes: int = 0) -> None:
 
     if changed:
         # One atomic write commits the re-sized/re-scored queue, the snapshot's
-        # refreshed plays, AND the removal of any physically-gone snapshot rows
-        # together, so they can never drift apart on a half-failure.
-        save_pending(store, snapshot_watch_updates=watch_updates,
+        # refreshed plays (unless suppressed right before _redline_fast_path so
+        # _confirmed_unwatched still sees the pre-watch baseline), AND the
+        # removal of any physically-gone snapshot rows together.
+        save_pending(store,
+                     snapshot_watch_updates=(watch_updates if persist_watch_updates else None),
                      snapshot_delete_paths=gone_paths)
 
 
@@ -6678,6 +6759,102 @@ def _plan_stamp_current() -> bool:
 
     return all(_norm(stamp.get(key)) == _norm(_PLAN_CONFIG_RAW.get(key))
                for key in _PLAN_CONFIG_KEYS)
+
+
+def _select_fast_path_plan(ordered, lead_set, *, is_protected, join, fresh, preview: bool = False) -> dict:
+    """Shared fast-path candidate classification used by BOTH _redline_fast_path
+    and _debug_cleanup_delete_preview so preview and live cleanup can never drift (B22).
+
+    In preview=True mode, entry['size_bytes'] is not mutated and messages use
+    'Would ...' phrasing; unmounted monitored branches stay queued in both modes."""
+    work = []          # (key, Path, size_bytes, entry)
+    dead = []          # marks whose file is already gone on a mounted branch
+    linked = []        # marks whose file is hardlinked: deleting frees nothing
+    unmounted = 0      # marks whose branch is offline; left alone, not "gone"
+    covered = 0
+    spared_watched = 0
+    spared_protected = 0
+    sizes_refreshed = 0
+
+    for key, entry in ordered:
+        p = Path(key)
+        if is_protected(key, entry, join.get(key)):
+            spared_protected += 1
+            if preview:
+                log(f"Would spare (protected since marked): {entry.get('title') or key}")
+            else:
+                log(f"Fast path: skipping (protected since marked): {entry.get('title') or key}")
+            continue
+        if not p.exists():
+            if not _monitored_root_present(key):
+                unmounted += 1
+                if preview and key in lead_set:
+                    log(f"Would keep queued (library branch is not mounted — storage offline): "
+                        f"{entry.get('title') or key}")
+                continue
+            dead.append(key)
+            if preview and key in lead_set:
+                log(f"Would skip (file already gone — dropped from queue): {entry.get('title') or key}")
+            continue
+        if not is_safe_to_delete(p):
+            continue
+        if key not in lead_set:
+            continue
+        if not _confirmed_unwatched(join.get(key), fresh):
+            spared_watched += 1
+            if preview:
+                log(f"Would spare (watched since marked, or unverifiable): {entry.get('title') or key}")
+            else:
+                log(f"Fast path: sparing (watched since marked, or unverifiable): {entry.get('title') or key}")
+            continue
+        try:
+            _st = p.stat()
+        except FileNotFoundError:
+            if _monitored_root_present(key):
+                dead.append(key)
+                if preview:
+                    log(f"Would skip (file already gone — dropped from queue): {entry.get('title') or key}")
+            else:
+                unmounted += 1
+                if preview:
+                    log(f"Would keep queued (library branch is not mounted — storage offline): "
+                        f"{entry.get('title') or key}")
+            continue
+        except OSError:
+            continue
+        size = _st.st_size
+        if _has_other_links(_st):
+            linked.append(key)
+            if preview:
+                log(f"Would skip (hardlinked — deleting it would free no space; "
+                    f"dropped from queue): {entry.get('title') or key}")
+            else:
+                log(f"Fast path: skipping and unmarking (hardlinked — deleting it would "
+                    f"free no space): {entry.get('title') or key}")
+            continue
+        planned = parse_int(entry.get("size_bytes"), 0)
+        if planned > 0 and size != planned:
+            sizes_refreshed += 1
+            if preview:
+                log(f"Would refresh size from disk ({planned} → {size} bytes; replaced "
+                    f"since it was planned): {entry.get('title') or key}")
+            else:
+                entry["size_bytes"] = size
+                log(f"Fast path: size refreshed from disk ({planned} → {size} bytes; "
+                    f"replaced since it was planned): {entry.get('title') or key}")
+        work.append((key, p, size, entry))
+        covered += size
+
+    return {
+        "work": work,
+        "dead": dead,
+        "linked": linked,
+        "unmounted": unmounted,
+        "covered": covered,
+        "spared_watched": spared_watched,
+        "spared_protected": spared_protected,
+        "sizes_refreshed": sizes_refreshed,
+    }
 
 
 def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
@@ -6727,8 +6904,8 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
             "since Simulate) — running the full scan.")
         return False
     try:
-        plex_paths, plex_keys, _plex_imdb, plex_tmdb = fetch_protected_paths()
-        jf_ids, jf_paths, _jf_imdb, jf_tmdb = _jellyfin_protected_items()
+        plex_paths, plex_keys, plex_imdb, plex_tmdb = fetch_protected_paths()
+        jf_ids, jf_paths, jf_imdb, jf_tmdb = _jellyfin_protected_items()
         jf_favorites = _jellyfin_favorite_paths()
     except SystemExit:
         raise   # a Stop (SIGTERM) mid-fetch ends the run; it must never reroute into the full scan
@@ -6736,11 +6913,12 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
         log(f"Fast path unavailable: protection could not be verified ({e}) — "
             "running the full scan.")
         return False
-    # Robust protection match (path SET + rating_key/jf-id/tmdb), NOT an exact path
+    # Robust protection match (path SET + rating_key/jf-id/imdb/tmdb), NOT an exact path
     # string — the queue key and the fresh protection path can differ by mount /
     # symlink / case for the same physical file (dual-server, Unraid user-shares).
     is_protected = _make_protection_check(plex_paths, plex_keys, plex_tmdb,
-                                          jf_ids, jf_paths, jf_tmdb, jf_favorites)
+                                          jf_ids, jf_paths, jf_tmdb, jf_favorites,
+                                          plex_imdb=plex_imdb, jf_imdb=jf_imdb)
 
     # Fresh watch re-check: an emergency must never delete a movie watched since
     # it was marked. Fetch fresh watch data for the LEADING covering set (bounded
@@ -6793,87 +6971,18 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
         log(f"Fast path: fresh watch re-check unavailable ({e}) — running the full scan.")
         return False
 
-    # One pass to build the deletable work list (in plan order) and prove the
-    # queue covers the target. The list deliberately spans the whole leading set,
-    # not just the minimal covering prefix: a file whose unlink later fails (say,
-    # permissions changed since Simulate) must be routed around by consuming later
-    # entries, never silently shorting the emergency.
-    work = []          # (key, Path, size_bytes, entry)
-    dead = []          # marks whose file is already gone; dropped from the queue
-    linked = []        # marks whose file is hardlinked: deleting frees nothing
-    unmounted = 0      # marks whose branch is offline; left alone, not "gone"
+    # One shared classification pass (B22) to build the deletable work list and
+    # prove the queue covers the target.
+    sel = _select_fast_path_plan(ordered, lead_set, is_protected=is_protected,
+                                 join=join, fresh=fresh, preview=False)
+    work = sel["work"]
+    dead = sel["dead"]
+    linked = sel["linked"]
+    unmounted = sel["unmounted"]
+    covered = sel["covered"]
+    spared_watched = sel["spared_watched"]
+    sizes_refreshed = sel["sizes_refreshed"]
     gone_snapshot: set = set()   # gone files, deleted here or vanished; pruned from the snapshot too
-    covered = 0
-    spared_watched = 0
-    sizes_refreshed = 0
-    for key, entry in ordered:
-        p = Path(key)
-        if is_protected(key, entry, join.get(key)):
-            log(f"Fast path: skipping (protected since marked): {entry.get('title') or key}")
-            continue
-        if not p.exists():
-            if not _monitored_root_present(key):
-                # ENOENT because this file's monitored branch is not mounted, not
-                # because the movie was removed. The gate above only asks whether
-                # ANY root is up, so one array dropping out of several still gets
-                # here — and purging would drop that whole branch from the queue
-                # AND the library snapshot, exactly what the same per-file guard
-                # in _revalidate_pending_marks exists to survive.
-                unmounted += 1
-                continue
-            # The marked file is already gone (deleted out from under us since the
-            # queue was built; e.g. the user removed the movie manually). Silently
-            # drop the dead mark and keep consuming the next in line so the target
-            # is still covered; never short the run over a stale entry.
-            dead.append(key)
-            continue
-        if not is_safe_to_delete(p):
-            continue
-        if key not in lead_set:
-            # Past the fresh-data horizon: nothing here was re-checked, so it is
-            # not deletable this run — and not "spared" either. Logging it as
-            # spared named every eligible title in the library as watched since
-            # marked, and inflated the count the fall-back message quotes. The
-            # loop still walks the whole queue for the dead-mark drop above.
-            continue
-        if not _confirmed_unwatched(join.get(key), fresh):
-            # Watched since marking, or can't be verified fresh; spare it and let
-            # the next in line cover the space instead.
-            spared_watched += 1
-            log(f"Fast path: sparing (watched since marked, or unverifiable): {entry.get('title') or key}")
-            continue
-        try:
-            _st = p.stat()
-        except FileNotFoundError:
-            # Vanished between the exists() check and stat(); a dead mark only if
-            # its branch is still mounted, same reason as above.
-            if _monitored_root_present(key):
-                dead.append(key)
-            continue
-        except OSError:
-            continue
-        size = _st.st_size
-        if _has_other_links(_st):
-            # Deleting it would free nothing (another name shares the data), so
-            # it can never cover the deficit. Drop the mark, as the next full
-            # scan would: the movie stays in the library.
-            linked.append(key)
-            log(f"Fast path: skipping and unmarking (hardlinked — deleting it would "
-                f"free no space): {entry.get('title') or key}")
-            continue
-        # The LOCAL stat is the size authority: a file replaced since the plan
-        # (a quality upgrade) keeps its place in score order, but its fresh
-        # bytes drive the coverage math and the File size optimization below,
-        # and the stored mark is updated in the same breath so the queue,
-        # the display, and the deficit prefix all read true afterwards.
-        planned = parse_int(entry.get("size_bytes"), 0)
-        if planned > 0 and size != planned:
-            sizes_refreshed += 1
-            entry["size_bytes"] = size
-            log(f"Fast path: size refreshed from disk ({planned} → {size} bytes; "
-                f"replaced since it was planned): {entry.get('title') or key}")
-        work.append((key, p, size, entry))
-        covered += size
     # Drop the dead marks from the queue so they don't linger tick after tick. If
     # coverage still falls short we fall back below, but the dead-mark cleanup is
     # persisted either way so the stale entries are gone from the cache for good.
@@ -6964,19 +7073,21 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
                     unlink_errors += 1
                     continue
                 _RUN_DELETED_FILES = True
-                # Its snapshot row is a phantom now, as a vanished file's is. A
-                # settings save rebuilds the plan from the snapshot without a
-                # rescan, and left there the row was re-scored and marked again:
-                # in the test lab the films a Cleanup had just deleted were the
-                # next save's plan.
+                # Immediately drop the unlinked file from store & record it for
+                # snapshot pruning so a deferred SIGTERM or Radarr abort after
+                # unlink never leaves a deleted file marked in SQLite (B40).
+                store.pop(key, None)
                 gone_snapshot.add(key)
+                deleted_count += 1
+                bytes_freed += size
+                fast_deleted_items.append({"title": title, "size": size})
                 # The section banner lands only once a deletion actually does:
                 # a fast path that deletes nothing falls back to the full scan,
                 # and an early DELETIONS banner would make the dashboard's
                 # section deep-link swallow that whole scan.
-                if deleted_count == 0:
+                if deleted_count == 1:
                     log_stage("DELETIONS", phase="deleting")
-                log(f"Deleted (queue #{deleted_count + 1}): {title} | "
+                log(f"Deleted (queue #{deleted_count}): {title} | "
                     f"score={entry.get('score')} | size={bytes_to_gb(size):.2f} GB | path={p}")
                 log_deleted(title, p, size, score=entry.get("score"))
             finally:
@@ -6991,10 +7102,6 @@ def _redline_fast_path(to_free_bytes, *, trigger="REDLINE", do_radarr=False,
                 cleanup_radarr({"path": p, "title": title,
                                 "tmdb_id": entry.get("tmdb_id"),
                                 "section_id": entry.get("section_id")})
-            store.pop(key, None)
-            deleted_count += 1
-            bytes_freed += size
-            fast_deleted_items.append({"title": title, "size": size})
     except SystemExit:
         save_pending(store, snapshot_delete_paths=gone_snapshot)
         log("Stopped mid-emergency — the trimmed marked queue was saved.")
@@ -7081,8 +7188,8 @@ def _debug_cleanup_delete_preview(to_free_bytes):
             "the queue, then Debug Cleanup again.")
         return 0, 0, False, []
     try:
-        plex_paths, plex_keys, _plex_imdb, plex_tmdb = fetch_protected_paths()
-        jf_ids, jf_paths, _jf_imdb, jf_tmdb = _jellyfin_protected_items()
+        plex_paths, plex_keys, plex_imdb, plex_tmdb = fetch_protected_paths()
+        jf_ids, jf_paths, jf_imdb, jf_tmdb = _jellyfin_protected_items()
         jf_favorites = _jellyfin_favorite_paths()
     except SystemExit:
         raise
@@ -7092,7 +7199,8 @@ def _debug_cleanup_delete_preview(to_free_bytes):
     # Same robust match the real fast path uses (see _make_protection_check) so the
     # preview spares exactly what a real Cleanup would, not just exact-path matches.
     is_protected = _make_protection_check(plex_paths, plex_keys, plex_tmdb,
-                                          jf_ids, jf_paths, jf_tmdb, jf_favorites)
+                                          jf_ids, jf_paths, jf_tmdb, jf_favorites,
+                                          plex_imdb=plex_imdb, jf_imdb=jf_imdb)
 
     # Fresh watch re-check on the leading covering set (bounded, ~1.5x the target),
     # exactly like the real fast path; only movies CONFIRMED unwatched on fresh
@@ -7127,51 +7235,17 @@ def _debug_cleanup_delete_preview(to_free_bytes):
         log(f"Fresh watch re-check unavailable ({e}) — a real Cleanup would fall back to a full scan.")
         return 0, 0, False, []
 
-    # Build the deletable leading set (in plan order), sparing the same movies a
-    # real run would (protected, gone, watched-since). Bounded to the fresh-data
-    # horizon (the lead set above): a real emergency only re-checks that leading
-    # window, so we never iterate the whole (potentially thousands-long) queue.
+    # Shared selection pass (B22) so Debug Cleanup preview matches _redline_fast_path
+    # on every guard (including keeping marks on unmounted monitored branches).
     lead_set = set(lead)
-    pend, spared_watched, spared_protected = [], 0, 0
-    for key, entry in ordered:
-        p = Path(key)
-        if is_protected(key, entry, join.get(key)):
-            spared_protected += 1
-            log(f"Would spare (protected since marked): {entry.get('title') or key}")
-            continue
-        if key not in lead_set:
-            break                                   # past the fresh-data horizon
-        if not p.exists():
-            # A real Cleanup silently drops this dead mark and moves to the next;
-            # mirror that here without touching the queue.
-            log(f"Would skip (file already gone — dropped from queue): {entry.get('title') or key}")
-            continue
-        if not is_safe_to_delete(p):
-            continue
-        if not _confirmed_unwatched(join.get(key), fresh):
-            spared_watched += 1
-            log(f"Would spare (watched since marked, or unverifiable): {entry.get('title') or key}")
-            continue
-        try:
-            _st = p.stat()
-        except OSError:
-            continue
-        size = _st.st_size
-        if _has_other_links(_st):
-            log(f"Would skip (hardlinked — deleting it would free no space; "
-                f"dropped from queue): {entry.get('title') or key}")
-            continue
-        # Mirror the real fast path: a file replaced since the plan stays in
-        # line at its FRESH size (the local stat is the truth); the preview
-        # names the refresh so the numbers explain themselves. Preview only —
-        # the stored mark is not touched here.
-        planned = parse_int(entry.get("size_bytes"), 0)
-        if planned > 0 and size != planned:
-            log(f"Would refresh size from disk ({planned} → {size} bytes; replaced "
-                f"since it was planned): {entry.get('title') or key}")
-        pend.append({"retention_score": float(entry.get("score") or 0.0),
-                     "file_size": size, "title": str(entry.get("title") or p.name),
-                     "_path": p, "_entry": entry, **_entry_quality(entry)})
+    sel = _select_fast_path_plan(ordered, lead_set, is_protected=is_protected,
+                                 join=join, fresh=fresh, preview=True)
+    spared_watched = sel["spared_watched"]
+    spared_protected = sel["spared_protected"]
+    pend = [{"retention_score": float(entry.get("score") or 0.0),
+             "file_size": size, "title": str(entry.get("title") or p.name),
+             "_path": p, "_entry": entry, **_entry_quality(entry)}
+            for _key, p, size, entry in sel["work"]]
 
     # Select WHICH to delete with the SAME File size optimization the real fast
     # path uses (_pop_next_deletion), against the live remaining target, and log
@@ -7348,9 +7422,8 @@ def _space_threshold_errors(usage_info=None, *, enforce_headroom_safety=True):
             errors.append(f"REDLINE_GB ({REDLINE_GB}) must be lower than HEADROOM_GB ({HEADROOM_GB}) — "
                           "or untick Headroom.")
 
-    if MAX_LIBRARY_GB is not None:
-        if not _is_number(MAX_LIBRARY_GB) or MAX_LIBRARY_GB <= 0:
-            errors.append("MAX_LIBRARY_GB must be greater than zero, or None to disable it.")
+    if MAX_LIBRARY_GB is not None and (not _is_number(MAX_LIBRARY_GB) or MAX_LIBRARY_GB <= 0):
+        errors.append("MAX_LIBRARY_GB must be greater than zero, or None to disable it.")
 
     # Every threshold may be off at once; a valid, saveable idle state. The
     # app keeps Monitor Only and Automatic Cleanup unavailable until a trigger
@@ -8123,7 +8196,13 @@ def _run_gate(*, _manual_cleanup, _is_sim, daily_breach, redline_hit, immediate_
         # cap deficit (file-size optimized, on fresh watch data), persisting the
         # refreshed scores/plays. The delete below then consumes the covering prefix
         # from this freshly-maintained queue.
-        _revalidate_pending_marks(_daily_deficit_bytes(used_gb, max_gb, library_gb))
+        # B61: Pass the un-subtracted pool deficit on Manual Cleanup so TV share
+        # cannot zero out the movie deficit and strip movie delay clocks before
+        # _redline_fast_path runs.
+        _manual_raw_deficit = int(shared.pool_deficit_gb(
+            used_gb, max_gb, library_gb, MAX_LIBRARY_GB) * 1_000_000_000)
+        _revalidate_pending_marks(max(to_free_bytes, _manual_raw_deficit),
+                                  persist_watch_updates=False)
         # Incremental: delete from the standing cached queue (the SAME method as
         # the redline emergency and Debug Cleanup); no full library rescan. The
         # manual button ghosts until a Simulate has built a current plan, so this
@@ -8232,8 +8311,6 @@ def _run_gate(*, _manual_cleanup, _is_sim, daily_breach, redline_hit, immediate_
                 emit_progress(status="done", phase="done", skipped_stages=[1, 2, 3],
                               message=f"Waiting for today's scheduled run time ({DAILY_RUN_TIME}).")
                 return True
-            write_last_cleanup_date()
-
             log(
                 f"Over space limits [{trigger}] ({used_gb:.1f} GB used, "
                 f"{free_gb:.1f} GB free). Running scheduled daily cleanup."
@@ -8391,12 +8468,28 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
                     entry["title"] = candidate["title"]
                     entry["score"] = round(candidate["retention_score"], 3)
                     entry["size_bytes"] = size_before
+                    entry["tmdb_id"] = candidate.get("tmdb_id")
+                    entry["imdb_id"] = candidate.get("imdb_id")
+                    entry["section_id"] = candidate.get("section_id")
+                    entry["resolution"] = candidate.get("resolution")
+                    entry["bitrate"] = parse_int(candidate.get("bitrate"), 0)
+                    entry["video_codec"] = candidate.get("video_codec")
                     kept_marks[key] = entry
                     marked_count += 1
                     planned_bytes += size_before
                     continue
                 log(f"Mark aged {age_days} day(s) (delay {entry_delay}) — deleting: {candidate['title']}")
-            _did_delete = delete_candidate(candidate)
+            try:
+                _did_delete = delete_candidate(candidate)
+            except SystemExit:
+                # B40: SIGTERM or Radarr abort after path.unlink() must still
+                # record the deleted file so the outer except SystemExit drops
+                # it from both the queue and the snapshot.
+                if not candidate["path"].exists():
+                    _gone_keys.add(key)
+                    if mark_store.pop(key, None) is not None:
+                        mark_store_dirty = True
+                raise
             if _did_delete:
                 deleted_count += 1
                 bytes_freed += size_before
@@ -8432,11 +8525,17 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
                 entry["title"] = candidate["title"]
                 entry["score"] = round(candidate["retention_score"], 3)
                 entry["size_bytes"] = size_before
+                entry["tmdb_id"] = candidate.get("tmdb_id")
+                entry["imdb_id"] = candidate.get("imdb_id")
+                entry["section_id"] = candidate.get("section_id")
+                entry["resolution"] = candidate.get("resolution")
+                entry["bitrate"] = parse_int(candidate.get("bitrate"), 0)
+                entry["video_codec"] = candidate.get("video_codec")
                 kept_marks[key] = entry
                 log(f"WARN: deletion did not remove {candidate['title']}; "
                     "keeping its existing mark (will retry next run).")
     except SystemExit:
-        if use_delay or mark_store_dirty:
+        if use_delay or mark_store_dirty or _gone_keys:
             save_pending({**mark_store, **kept_marks}, snapshot_delete_paths=_gone_keys)
             log("Stopped mid-run — marked-queue changes so far were saved.")
         raise
@@ -8456,13 +8555,14 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
                 e = {"title": c["title"], "score": round(c["retention_score"], 3),
                      "marked_at": None,
                      "size_bytes": parse_int(c.get("file_size"), 0)}
-            # Radarr identity on every entry, every rebuild. An incremental queue
-            # delete (manual Cleanup, redline emergency) reads it from the queue
-            # and nowhere else, and this rebuild replaces the WHOLE queue — drop
-            # it and later deletions unlink the file while Radarr keeps the movie
-            # monitored and re-grabs it.
+            # Radarr & protection identity + picture quality on every entry,
+            # every rebuild (B60: preserves QUALITY_BIAS after full-scan runs).
             e["tmdb_id"] = c.get("tmdb_id")
+            e["imdb_id"] = c.get("imdb_id")
             e["section_id"] = c.get("section_id")
+            e["resolution"] = c.get("resolution")
+            e["bitrate"] = parse_int(c.get("bitrate"), 0)
+            e["video_codec"] = c.get("video_codec")
             q[k] = e
         return q
 
@@ -8487,11 +8587,9 @@ def _delete_and_report(*, candidates, build_stats, total_scanned,
         # target: everything planned was deleted outright, so nothing stays
         # marked — the surviving candidates remain as the eligible queue.
         save_pending(_full_queue(), stamp_thresholds=True, snapshot_delete_paths=_gone_keys)
-    elif mark_store_dirty:
+    elif mark_store_dirty or _gone_keys:
         # Redline runs never reshape the daily plan; they only drop entries
-        # whose files they deleted. Redline-only mode lands here for EVERY live
-        # run, including manual: the queue is the standing preview, so runs only
-        # ever trim it (the app tops it back up afterwards).
+        # whose files they deleted and prune their phantom snapshot rows (B58).
         save_pending(mark_store, snapshot_delete_paths=_gone_keys)
 
     # Say it out loud when this run took materially more than it needed, so a
@@ -8694,6 +8792,48 @@ def _read_library_size(*, usage_info, used_gb, free_gb, _is_info):
     return library_gb, total_gb, measure_fresh
 
 
+_ENGINE_LOCK_FD = None
+
+
+def _acquire_engine_lock():
+    """Cross-process exclusive lock on OUTPUT_DIR/.engine.lock (B21) so a cron
+    or CLI invocation cannot overlap an active app-driven engine run and wipe
+    its queue/marks. Returns True on success, False if another engine holds it."""
+    global _ENGINE_LOCK_FD
+    if fcntl is None or _ENGINE_LOCK_FD is not None:
+        return True
+    try:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        lock_path = OUTPUT_DIR / ".engine.lock"
+        fd = _os.open(str(lock_path), _os.O_CREAT | _os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _os.close(fd)
+            return False
+        _ENGINE_LOCK_FD = fd
+        return True
+    except OSError:
+        # Read-only or non-locking filesystem: fall through rather than break runs.
+        return True
+
+
+def _release_engine_lock():
+    global _ENGINE_LOCK_FD
+    fd = _ENGINE_LOCK_FD
+    _ENGINE_LOCK_FD = None
+    if fd is not None:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            _os.close(fd)
+        except OSError:
+            pass
+
+
 def main():
     # Load saved config from JSON file (Docker / web UI mode).
     _load_config_from_file()
@@ -8701,6 +8841,15 @@ def main():
     if _MODE_OVERRIDE:
         global RUN_MODE
         RUN_MODE = _MODE_OVERRIDE
+
+    # B21: Acquire cross-process flock BEFORE reset_log() / emit_progress() so a
+    # colliding second invocation never truncates the active run's log or progress.
+    if not _acquire_engine_lock():
+        sys.stderr.write(
+            f"MediaReducer: another engine.py process is already running in {OUTPUT_DIR} — exiting.\n"
+        )
+        raise SystemExit(1)
+    atexit.register(_release_engine_lock)
 
     global LOGFILE, _QUIET_PROGRESS
     if RUN_MODE in ("debug_info", "reconcile"):
@@ -8765,6 +8914,7 @@ def main():
                 refetch_protection=_os.environ.get("MEDIAREDUCER_RECONCILE_REFETCH", "") == "1")
         except Exception as e:
             log(f"Reconcile aborted: {e}")
+            raise SystemExit(1)
         return
 
     emit_progress(schema=1, status="running", phase="checking", mode=RUN_MODE,
@@ -8865,8 +9015,11 @@ def main():
     library_gb, total_gb, library_measure_fresh = _read_library_size(
         usage_info=usage_info, used_gb=used_gb, free_gb=free_gb, _is_info=_is_info)
 
-    over_limit = used_gb >= max_gb
-    redline_hit = REDLINE_GB is not None and free_gb <= REDLINE_GB
+    # B59: Headroom is disabled when HEADROOM_GB <= 0, and exact equality has
+    # zero deficit; require a strictly positive breach so disabled/zero-deficit
+    # runs never burn the daily window or wipe delay clocks.
+    over_limit = (HEADROOM_GB or 0) > 0 and used_gb > max_gb
+    redline_hit = REDLINE_GB is not None and REDLINE_GB > 0 and free_gb < REDLINE_GB
     library_cap_hit = (_cap_active and MAX_LIBRARY_GB is not None
                        and library_gb is not None and library_gb > MAX_LIBRARY_GB)
     # Only Redline is an emergency trigger. The Library Size Cap shares the
@@ -8887,7 +9040,9 @@ def main():
 
     # ── Decide whether to run ────────────────────────────────────────────────
 
-    if _cap_floor_refusal(library_cap_hit=library_cap_hit, library_gb=library_gb,
+    # B38: Redline is an emergency floor that ignores MAX_LIBRARY_GB; never let
+    # the Library Size Cap safety floor block a Redline emergency cleanup.
+    if not redline_hit and _cap_floor_refusal(library_cap_hit=library_cap_hit, library_gb=library_gb,
                           _is_sim=_is_sim, _is_debug_cleanup=_is_debug_cleanup):
         return
 
@@ -8919,6 +9074,12 @@ def main():
     # ── Build candidates and run cleanup ────────────────────────────────────
 
     candidates, build_stats, total_scanned = build_candidates()
+    # B78: Stamp today's daily window ONLY after build_candidates() succeeds,
+    # so a transient server timeout or offline mount during candidate collection
+    # never burns the scheduled daily run window.
+    if (RUN_MODE == "headroom" and not _manual_cleanup and not _is_sim
+            and not immediate_trigger and daily_breach):
+        write_last_cleanup_date()
 
     # The library size that drives the cap comes straight from disk in
     # get_library_size_gb() (library_gb above), so it reflects the true current
@@ -8939,7 +9100,7 @@ def main():
     _tv_share_fresh, _tv_takes = _split_pool_with_seasons(candidates, _raw_daily_bytes)
     if _tv_takes is not None:
         _stamp_tv_takes(_tv_takes, _tv_share_fresh)
-        if not _manual_cleanup and not immediate_trigger:
+        if not _manual_cleanup and (_is_sim or not immediate_trigger):
             _redline_now_gb = (max(0.0, (REDLINE_GB or 0) - free_gb)
                                if redline_hit else 0.0)
             to_free_gb, to_free_bytes = _movie_target_after_split(
@@ -9007,5 +9168,22 @@ if __name__ == "__main__":
     # rather than relying on atexit hooks that some exit paths skip.
     try:
         main()
+    except SystemExit:
+        raise
+    except Exception:
+        # B19: Record unhandled tracebacks into lastrun.log + stderr so crashes
+        # never vanish silently.
+        tb = traceback.format_exc()
+        try:
+            log(f"ABORT: Unhandled exception in engine:\n{tb.rstrip()}")
+        except Exception:
+            pass
+        try:
+            emit_progress(status="error", message="Run ended unexpectedly — see the log for details.")
+        except Exception:
+            pass
+        sys.stderr.write(tb)
+        raise SystemExit(1)
     finally:
         _finalize_run()
+        _release_engine_lock()

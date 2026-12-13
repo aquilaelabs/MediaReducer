@@ -2,11 +2,9 @@
 from the snapshot and queue by every upkeep path; (2) an OFFLINE library (NAS
 down, mount vanished) must never read as "everything was deleted" — every upkeep
 and scan path fails closed until the mount returns."""
-import os
 import shutil
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -155,13 +153,13 @@ with tempfile.TemporaryDirectory() as td:
 # and prunes every snapshot row, a full scan overwrites the snapshot with empty,
 # and the fast path clears the queue. All of that is real data loss on a routine
 # NAS-offline event.
-# 
+#
 # Guards under test:
 #   • _revalidate_pending_marks keeps the queue + snapshot when the monitored root
 #     is absent, but still prunes a genuinely-gone file when the root IS mounted.
 #   • _write_library_snapshot([]) keeps the last good snapshot while unmounted.
 #   • build_candidates aborts (fail closed) instead of scanning an unmounted library.
-# 
+#
 # Hermetic: temp DB + temp library; 'unmount' = remove the monitored dir.
 # ══════════════════════════════════════════════════════════════════════════
 

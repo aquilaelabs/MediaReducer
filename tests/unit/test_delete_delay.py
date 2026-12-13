@@ -10,7 +10,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _dbstate
 import atexit
 import shutil
-import tempfile
 # Private per-run OUTPUT_DIR: a fixed shared path leaks window/pending
 # state between test files and suite runs (rest of the suite uses tempdirs).
 _OUT_DIR = tempfile.mkdtemp(prefix="mr-test-out.")

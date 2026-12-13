@@ -209,11 +209,17 @@ check('the panel and the mode specs both read Off',
 // identical to live text. So move the disk first, with everything off, and require the
 // panel to follow — that is the only version of this check that fails when the
 // figures stop being updated.
+// Freeze the background 4s /api/status poll while asserting synthetic disk
+// figures so a real poll landing inside the window never repaints /tmp (B25).
+await p.route('**/api/status*', r => r.abort());
 await p.evaluate(() => _applyStatusPayload({
   run_active: false, summary_active: false, cleanup_state: {},
   disk: { total_gb: 2000, used_gb: 1500, free_gb: 500, pct_used: 75 },
   library_gb: 1200, thresholds_configured: true }));
-await p.waitForTimeout(200);
+await p.waitForFunction(
+  () => document.getElementById('ts-free-value')?.textContent === '500.0',
+  { timeout: 3000 }
+);
 const bareBar = await bar();
 check('free space still TRACKS the disk with every trigger off',
       bareBar.free === '500.0', bareBar.free);
@@ -228,6 +234,7 @@ check('the panel does not hide itself once nothing is armed',
 // The markers are the part that SHOULD go: nothing armed, nothing to mark.
 check('no trigger markers remain in the legend',
       JSON.stringify(bareBar.legend) === JSON.stringify(['library']), bareBar.legend.join());
+await p.unroute('**/api/status*');
 
 // ── Nothing monitored is a different state from nothing armed ───────────────
 // Neither _diskStats nor the library size is cleared when the paths go away

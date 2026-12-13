@@ -343,13 +343,20 @@ async function saveCfgToConfig(){
       const v=num('c-tie',null);
       if(v!=null&&v>=0.5&&v<=25)payload._NEAR_TIE_PTS_LAST=v;
     }
+    const _hdrs={'Content-Type':'application/json'};
+    if(typeof expConfigRevision==='string'&&expConfigRevision){
+      _hdrs['X-Config-Revision']=expConfigRevision;
+    }
     const r=await fetch('/api/score-config',{
       method:'POST',
-      headers:{'Content-Type':'application/json'},
+      headers:_hdrs,
       body:JSON.stringify(payload)
     });
     const data=await r.json().catch(()=>({}));
     if(!r.ok||!data.ok)throw new Error(data.error||'Could not save scoring config.');
+    if(typeof data.config_revision==='string'&&data.config_revision){
+      expConfigRevision=data.config_revision;
+    }
     if(data.config){
       // The response is authoritative: null means an enabled save cleared
       // the memory, so mirror it rather than keeping a stale value.
@@ -444,7 +451,7 @@ function retentionBreakdown(m,cfg){
   b.recency=rec*w.h;
   b.multi_user=Math.min(SCORING.MULTI_USER_PTS*users,SCORING.MULTI_USER_MAX_PTS)*w.h;
   b.imdb=(Number.isFinite(m.rating)&&m.rating>0)
-    ?Math.min(m.rating*10*voteConfidence(m.votes>0?m.votes:0),100)*w.q:0;
+    ?Math.min(m.rating*10*voteConfidence(m.votes),100)*w.q:0;
   // Soft shelf (mirror of the engine): continues the recency curve past its last
   // tier (the staleness cliff), reading the SAME recDays as the tiers above.
   // Tent weight (w.h * ramp): 0 at both dial ends, peaks mid-blend.
@@ -941,12 +948,12 @@ function renderT(){
     return`<tr class="movie-row ${selectedMovieId===m.id?'selected ':''}${m.status!=='ok'?'fx ':''}${pruned?'prune ':''}${tieMarks[i]}" data-mid="${htmlEsc(m.id)}" tabindex="0" role="button" aria-label="Load movie facts for ${htmlEsc(m.title)}" onclick="selectMovieById(this.dataset.mid)" onkeydown="selectMovieOnKey(event,this.dataset.mid)">
 <td class="ordcell">${m.status==='ok'?rank.get(m.id):'—'}</td>
 <td style="max-width:175px;overflow:hidden;text-overflow:ellipsis">${htmlEsc(m.title)}</td>
-<td style="color:var(--text-secondary);white-space:nowrap">${typeLabel(m)}</td>
-<td style="color:var(--text-secondary)">${m.year}</td>
+<td style="color:var(--text-secondary);white-space:nowrap">${htmlEsc(typeLabel(m))}</td>
+<td style="color:var(--text-secondary)">${htmlEsc(m.year)}</td>
 <td>${Number.isFinite(m.rating)?m.rating.toFixed(1):'—'}</td>
 <td style="color:var(--text-secondary)">${m.votes>0?fmtV(m.votes):'—'}</td>
-<td style="color:var(--text-secondary)">${f.plays}</td>
-<td style="color:var(--text-secondary)">${f.users}</td>
+<td style="color:var(--text-secondary)">${htmlEsc(f.plays)}</td>
+<td style="color:var(--text-secondary)">${htmlEsc(f.users)}</td>
 <td style="color:var(--text-secondary)">${f.lastPlayedDays!=null?fmtE(f.lastPlayedDays/30):'never'}</td>
 <td style="color:var(--text-secondary)">${f.addedDays!=null?fmtE(f.addedDays/30):'—'}</td>
 <td style="color:var(--text-secondary)">${m.sizeGb.toFixed(1)} GB</td>
@@ -1121,7 +1128,7 @@ async function loadPool(){
         title:m.title||'—',
         year:m.year||'—',
         rating:(Number.isFinite(m.rating)&&m.rating>0)?m.rating:null,
-        votes:m.votes||0,
+        votes:(m.votes==null?null:m.votes),
         playCount:m.plays||0,
         users:m.users||0,
         lastPlayedDays:(m.last_played>0)?Math.max(0,(now-m.last_played)/86400):null,
@@ -1155,7 +1162,8 @@ async function loadPool(){
       const seasons=(m.tv_seasons||[]).filter(s=>s&&typeof s==='object');
       if(!seasons.length)return[];
       const latestN=Math.max(...seasons.map(s=>s.n||0));
-      const oldestN=Math.min(...seasons.map(s=>s.n||0));
+      const realNs=seasons.map(s=>s.n||0).filter(n=>n>=1);
+      const oldestN=realNs.length?Math.min(...realNs):Math.min(...seasons.map(s=>s.n||0));
       // "Newest" for the season-eligibility rule = most recently ADDED (by
       // each season's own date, highest number as the tiebreak) — which may
       // not be the latest season.

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#171a1f" media="(prefers-color-scheme: dark)">
-  <meta name="theme-color" content="#e7e4de" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#d8d4ca" media="(prefers-color-scheme: light)">
   <title>{% block title %}MediaReducer{% endblock %}</title>
   {# Bootstrap and Inter are served from this container, not a CDN. Both are
      render-blocking, so on a host with no outbound internet (a NAS on an
@@ -39,6 +39,12 @@
         }
         document.documentElement.setAttribute('data-theme', saved);
         document.documentElement.setAttribute('data-bs-theme', saved);
+        var bg = getComputedStyle(document.documentElement).getPropertyValue('--page-bg').trim();
+        if (bg) {
+          document.querySelectorAll('meta[name="theme-color"]').forEach(function (m) {
+            m.setAttribute('content', bg);
+          });
+        }
       } catch (e) {}
     })();
     /* Start the entrance where the page before left off. Clicking a tab fades

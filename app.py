@@ -42,7 +42,9 @@ import io
 import json
 import math
 import os
+import posixpath
 import sys
+import unicodedata
 import re
 import shutil
 import signal
@@ -55,7 +57,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone as _utc_tz
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, quote_plus, urlencode, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -79,19 +81,7 @@ def _load_dotenv() -> None:
     so MEDIAREDUCER_* vars live in one place. A real env var always wins, so Docker is
     unaffected. Must run before any root/config constant is read; the engine subprocess
     inherits the result via os.environ.copy()."""
-    env_path = Path(os.environ.get("MEDIAREDUCER_ENV_FILE") or (APP_DIR / ".env"))
-    try:
-        text = env_path.read_text(encoding="utf-8")
-    except OSError:
-        return
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if key and key not in os.environ:
-            os.environ[key] = value.strip().strip('"').strip("'")
+    shared.load_dotenv(APP_DIR)
 
 
 _load_dotenv()
@@ -215,6 +205,9 @@ RADARR_SECTION_METHOD_LABELS = {
 }
 
 app = Flask(__name__)
+# Ceiling on incoming JSON/form request bodies so a misbehaving or malicious
+# client cannot exhaust memory with a multi-hundred-MB payload.
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
 
 @app.template_filter("commafy")
@@ -642,26 +635,9 @@ def _coerce_bool(value, *, default: bool = False) -> bool:
 
 
 def _normalize_library_path(value: str | None) -> str | None:
-    """Return a normalized path under the library root."""
-    root = FILESYSTEM_CHECK_PATH
-    root_name = root.rsplit("/", 1)[-1] or "library"
-    raw = str(value or "").strip().replace("\\", "/")
-    if not raw:
-        return None
-    if raw in ("/", root, root_name):
-        return root
-    if raw.startswith(root + "/"):
-        suffix = raw[len(root) + 1:]
-    elif raw.startswith(root_name + "/"):
-        suffix = raw[len(root_name) + 1:]
-    elif raw.startswith("/"):
-        # Unknown absolute path outside the library root: its root can't be
-        # inferred, so keep only the library folder name.
-        suffix = raw.rstrip("/").split("/")[-1]
-    else:
-        suffix = raw.lstrip("/")
-    suffix = suffix.strip("/")
-    return f"{root}/{suffix}" if suffix else None
+    """Return a normalized path strictly under the library root, or None if
+    blank or if '..' segments escape the library root."""
+    return shared.normalize_library_path(value, FILESYSTEM_CHECK_PATH)
 
 
 def _normalize_library_paths(cfg: dict) -> dict:
@@ -707,12 +683,14 @@ def _should_refresh_summary_after_config_save(saved_cfg: dict, new_cfg: dict) ->
 def _normalize_retention_scoring(cfg: dict) -> None:
     """Clamp the retention-score fields to their valid ranges."""
     try:
-        cfg["GRACE_PERIOD_DAYS"] = max(0, int(float(cfg.get("GRACE_PERIOD_DAYS", 30))))
-    except (TypeError, ValueError):
+        grace = _config_num(cfg.get("GRACE_PERIOD_DAYS", 30))
+        cfg["GRACE_PERIOD_DAYS"] = max(0, int(grace)) if grace is not None else 30
+    except (TypeError, ValueError, OverflowError):
         cfg["GRACE_PERIOD_DAYS"] = 30
     try:
-        cfg["SCORE_BALANCE"] = max(0, min(100, round(float(cfg.get("SCORE_BALANCE", 50)))))
-    except (TypeError, ValueError):
+        bal = _config_num(cfg.get("SCORE_BALANCE", 50))
+        cfg["SCORE_BALANCE"] = max(0, min(100, round(bal))) if bal is not None else 50
+    except (TypeError, ValueError, OverflowError):
         cfg["SCORE_BALANCE"] = 50
     cfg["MAX_IMDB_RATING"] = _clamp_max_imdb_rating(cfg.get("MAX_IMDB_RATING"))
     cfg["NEAR_TIE_PTS"] = _clamp_near_tie_pts(cfg.get("NEAR_TIE_PTS", 2))
@@ -731,11 +709,8 @@ def _clamp_max_imdb_rating(value):
     nothing, so it means the same as "no cutoff" rather than being an error."""
     if _is_blank(value):
         return None
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    if f <= 0:
+    f = _config_num(value)
+    if f is None or f <= 0:
         return None
     return round(min(10.0, f), 1)
 
@@ -745,28 +720,28 @@ def _clamp_near_tie_pts(value):
     file size optimization off, else clamp to 0.5–25."""
     if _is_blank(value):
         return None
-    try:
-        return round(max(0.5, min(25.0, float(value))), 1)
-    except (TypeError, ValueError):
+    f = _config_num(value)
+    if f is None:
         return None
+    return round(max(0.5, min(25.0, f)), 1)
 
 
 def _clamp_quality_bias(value):
     """Quality bias, 0–100 in whole steps: how far the pick inside the near-tie
     group leans from fewest titles toward lowest quality. Default 0 (off)."""
-    try:
-        return int(max(0, min(100, round(float(value)))))
-    except (TypeError, ValueError):
+    f = _config_num(value)
+    if f is None:
         return 0
+    return int(max(0, min(100, round(f))))
 
 
 def _clamp_staleness_months(value):
     """Max staleness window in months (the recency curve fades to 0 over it):
     a whole number clamped to 1–120, default 36."""
-    try:
-        return int(max(1, min(120, round(float(value)))))
-    except (TypeError, ValueError):
+    f = _config_num(value)
+    if f is None:
         return 36
+    return int(max(1, min(120, round(f))))
 
 
 # Hand-edit guard: config.json is only ever written by the GUI (which validates
@@ -863,6 +838,11 @@ def _config_file_issues(saved: dict) -> list[dict]:
         v = saved["MONITOR_DIRS"]
         if not isinstance(v, list) or any(not isinstance(x, str) or not x.strip() for x in v):
             bad("MONITOR_DIRS", "must be a list of path strings")
+        elif any(
+            ".." in x.replace("\\", "/").split("/") or _normalize_library_path(x) is None
+            for x in v
+        ):
+            bad("MONITOR_DIRS", f"must stay inside {FILESYSTEM_CHECK_PATH} (no '..' traversal)")
     if "MOVIE_EXTENSIONS" in saved:
         v = saved["MOVIE_EXTENSIONS"]
         if not isinstance(v, list) or not v or any(
@@ -873,8 +853,11 @@ def _config_file_issues(saved: dict) -> list[dict]:
             v = saved[key]
             if not isinstance(v, str):
                 bad(key, "must be a URL string (may be blank)")
-            elif v.strip() and not urlparse(_normalize_service_url(v)).netloc:
-                bad(key, "must be a valid URL, or blank")
+            elif v.strip():
+                norm_u = _normalize_service_url(v)
+                parsed_u = urlparse(norm_u)
+                if parsed_u.scheme.lower() not in ("http", "https") or not parsed_u.netloc:
+                    bad(key, "must be a valid http(s) URL, or blank")
     for key in ("TAUTULLI_API_KEY", "PLEX_TOKEN", "RADARR_API_KEY", "SONARR_API_KEY", "JELLYFIN_API_KEY"):
         if key in saved and not isinstance(saved[key], str):
             bad(key, "must be a string (may be blank)")
@@ -904,6 +887,10 @@ def _config_file_issues(saved: dict) -> list[dict]:
             _validate_daily_run_time(saved["DAILY_RUN_TIME"])
         except ValueError:
             bad("DAILY_RUN_TIME", "must be a 24-hour HH:MM time")
+    if "TV_SEASON_ELIGIBILITY" in saved:
+        v = saved["TV_SEASON_ELIGIBILITY"]
+        if not isinstance(v, str) or v.strip().lower() not in ("oldest", "except_newest", "all"):
+            bad("TV_SEASON_ELIGIBILITY", 'must be "oldest", "except_newest", or "all"')
     return issues
 
 
@@ -1040,25 +1027,33 @@ def _copy_config(cfg: dict) -> dict:
 
 
 def load_config() -> dict:
-    """The runtime config, memoized by config.json's (mtime, size): a single
-    /api/status poll asks for it hundreds of times (every timestamp render calls
-    it for the display format), and the file only changes on save. Each call
-    returns a fresh copy so callers can mutate it freely; the parse + GUI-rule
-    validation runs once per file version, not once per consult."""
+    """The runtime config, memoized by config.json's (dev, ino, mtime_ns, size):
+    a single /api/status poll asks for it hundreds of times (every timestamp
+    render calls it for the display format), and the file only changes on save.
+    Each call returns a fresh copy so callers can mutate it freely; the parse +
+    GUI-rule validation runs once per file version, not once per consult."""
     global _CONFIG_FILE_ISSUES
     try:
         st = CONFIG_PATH.stat()
-        key = (st.st_mtime_ns, st.st_size)
+        key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         key = None   # missing file (fresh install); a stable, memoizable state
     with _config_memo_lock:
         if _config_memo["key"] == key and _config_memo["cfg"] is not None:
-            _CONFIG_FILE_ISSUES = _config_memo["issues"]
+            _CONFIG_FILE_ISSUES = list(_config_memo["issues"])
             return _copy_config(_config_memo["cfg"])
     cfg, issues = _build_config()
+    try:
+        st2 = CONFIG_PATH.stat()
+        key2 = (st2.st_dev, st2.st_ino, st2.st_mtime_ns, st2.st_size)
+    except OSError:
+        key2 = None
     with _config_memo_lock:
-        _config_memo.update({"key": key, "cfg": cfg, "issues": issues})
-    _CONFIG_FILE_ISSUES = issues
+        if key2 == key:
+            _config_memo.update({"key": key, "cfg": cfg, "issues": list(issues)})
+        else:
+            _config_memo.update({"key": None, "cfg": None, "issues": []})
+        _CONFIG_FILE_ISSUES = list(issues)
     return _copy_config(cfg)
 
 
@@ -1101,6 +1096,8 @@ def save_config(cfg: dict, *, overwrite_invalid: bool = False) -> bool:
                       "until they are reset.", file=sys.stderr)
                 return False
         _atomic_write_json(CONFIG_PATH, cfg, indent=2)
+        with _config_memo_lock:
+            _config_memo.update({"key": None, "cfg": None, "issues": []})
     return True
 
 
@@ -1193,28 +1190,27 @@ def _connection_onboarding_needed(cfg: dict | None = None) -> bool:
     cfg = cfg or load_config()
     if cfg.get(CONNECTION_ONBOARDING_SEEN_KEY) or cfg.get(CONNECTION_EVER_CONFIGURED_KEY):
         return False
-    if _has_saved_connection_credentials(cfg):
-        return False
     # config.json exists from first boot, so the persisted marker is the reliable
     # signal. Once Config has been opened or any connection value ever saved, this
     # stays False even if those values are later deleted.
-    return True
+    return not _has_saved_connection_credentials(cfg)
 
 
 def _mark_connection_onboarding_seen(cfg: dict | None = None) -> dict:
-    """Persist that the user has visited Config so the first-run cue stops."""
+    """Persist that the user has visited Config so the first-run cue stops.
+    Always reloads under _config_io_lock so concurrent saves are never overwritten."""
     with _config_io_lock:
-        cfg = dict(cfg or load_config())
+        fresh = load_config()
         changed = False
-        if not cfg.get(CONNECTION_ONBOARDING_SEEN_KEY):
-            cfg[CONNECTION_ONBOARDING_SEEN_KEY] = True
+        if not fresh.get(CONNECTION_ONBOARDING_SEEN_KEY):
+            fresh[CONNECTION_ONBOARDING_SEEN_KEY] = True
             changed = True
-        if _has_saved_connection_credentials(cfg) and not cfg.get(CONNECTION_EVER_CONFIGURED_KEY):
-            cfg[CONNECTION_EVER_CONFIGURED_KEY] = True
+        if _has_saved_connection_credentials(fresh) and not fresh.get(CONNECTION_EVER_CONFIGURED_KEY):
+            fresh[CONNECTION_EVER_CONFIGURED_KEY] = True
             changed = True
         if changed:
-            save_config(cfg)
-        return cfg
+            save_config(fresh)
+        return fresh
 
 
 def _welcome_guide_needed(cfg: dict | None = None) -> bool:
@@ -1406,31 +1402,37 @@ def _sync_scheduler_mode_with_db() -> None:
     try:
         if _run_active or _summary_active:
             return
-        cfg = load_config()
-        mode = cfg.get("RUN_MODE")
-        db_fresh = _library_db_fresh(cfg)
-        if mode == "off":
-            # Waking needs the whole working set, not just the database; a
-            # server may have been deselected, or the last space trigger
-            # disarmed, while the scheduler rested.
-            if (cfg.get(RUN_MODE_USER_PAUSED_KEY)
-                    or not (db_fresh and _has_monitored_dirs(cfg)
-                            and _any_space_trigger_armed(cfg)
-                            and (cfg.get("USE_PLEX") or cfg.get("USE_JELLYFIN")))):
+        woke = False
+        demoted = False
+        with _config_io_lock:
+            cfg = load_config()
+            mode = cfg.get("RUN_MODE")
+            db_fresh = _library_db_fresh(cfg)
+            if mode == "off":
+                # Waking needs the whole working set, not just the database; a
+                # server may have been deselected, or the last space trigger
+                # disarmed, while the scheduler rested.
+                if (cfg.get(RUN_MODE_USER_PAUSED_KEY)
+                        or not (db_fresh and _has_monitored_dirs(cfg)
+                                and _any_space_trigger_armed(cfg)
+                                and (cfg.get("USE_PLEX") or cfg.get("USE_JELLYFIN")))):
+                    return
+                cfg["RUN_MODE"] = "paused"
+                woke = save_config(cfg)
+            elif not db_fresh and mode in ("paused", "headroom"):
+                # Demoting keys on the DATABASE alone: setup completeness (servers,
+                # paths) only changes through a config save, which applies the full
+                # lifecycle itself.
+                cfg["RUN_MODE"] = "off"
+                cfg.pop(RUN_MODE_USER_PAUSED_KEY, None)   # the system parked it, so it must wake
+                demoted = save_config(cfg)
+            else:
                 return
-            cfg["RUN_MODE"] = "paused"
-            if save_config(cfg):
-                _restart_schedule_clock()
-                print("Library scan complete — Scheduler Mode set to Monitor Only.", flush=True)
+        if woke:
+            _restart_schedule_clock()
+            print("Library scan complete — Scheduler Mode set to Monitor Only.", flush=True)
             return
-        # Demoting keys on the DATABASE alone: setup completeness (servers,
-        # paths) only changes through a config save, which applies the full
-        # lifecycle itself.
-        if db_fresh or mode not in ("paused", "headroom"):
-            return
-        cfg["RUN_MODE"] = "off"
-        cfg.pop(RUN_MODE_USER_PAUSED_KEY, None)   # the system parked it, so it must wake
-        if save_config(cfg):
+        if demoted:
             _restart_schedule_clock()
             print("The library database is missing or out of date — Scheduler Mode "
                   "rests at Paused; run Simulate and Monitor Only re-enables "
@@ -1920,23 +1922,24 @@ def api_timezone_init():
     deliberate choice or an existing install is never overwritten. Keeps "auto"
     if the posted zone is missing or invalid. Only touches TIME_ZONE + the flag;
     not the full config-save path."""
-    cfg = load_config()
-    already = (cfg.get("_TIME_ZONE_AUTODETECTED")
-               or cfg.get(CONNECTION_EVER_CONFIGURED_KEY)
-               or str(cfg.get("TIME_ZONE", "auto")).strip().lower() != "auto")
-    if already:
-        return jsonify({"ok": True, "already": True, "time_zone": cfg.get("TIME_ZONE", "auto")})
-    if _run_active:
-        # Never rewrite config mid-run; the next page load retries.
-        return jsonify({"ok": False, "deferred": True})
     tz = str((request.get_json(silent=True) or {}).get("tz") or "").strip()
     try:
         applied = _validate_time_zone(tz) if tz else "auto"
     except ValueError:
         applied = "auto"   # unknown browser zone; stay on the container clock
-    cfg["TIME_ZONE"] = applied
-    cfg["_TIME_ZONE_AUTODETECTED"] = True
-    save_config(cfg)
+    with _config_io_lock:
+        cfg = load_config()
+        already = (cfg.get("_TIME_ZONE_AUTODETECTED")
+                   or cfg.get(CONNECTION_EVER_CONFIGURED_KEY)
+                   or str(cfg.get("TIME_ZONE", "auto")).strip().lower() != "auto")
+        if already:
+            return jsonify({"ok": True, "already": True, "time_zone": cfg.get("TIME_ZONE", "auto")})
+        if _run_active:
+            # Never rewrite config mid-run; the next page load retries.
+            return jsonify({"ok": False, "deferred": True})
+        cfg["TIME_ZONE"] = applied
+        cfg["_TIME_ZONE_AUTODETECTED"] = True
+        save_config(cfg)
     if _apply_configured_time_zone(cfg):
         # Startup judged today's slot under the CONTAINER clock; re-judge under
         # the detected zone, in both directions: burn if the corrected clock is
@@ -1971,6 +1974,9 @@ _run_manual    = False
 _run_start     = None          # datetime
 _run_process   = None          # subprocess.Popen
 _run_stop_requested = threading.Event()
+_tv_pass_active = False
+_tv_pass_done = threading.Event()
+_tv_pass_done.set()
 _shutting_down = False         # a container/app shutdown signal is being handled
 _summary_active = False        # background Summary (debug_info) stats refresh in progress
 _summary_queued = False        # coalesced follow-up Summary requested while one is active
@@ -2590,7 +2596,7 @@ def run_script(mode_override: str | None = None, manual: bool = False,
         _clear_run_report(output_dir())
 
     def _worker():
-        global _run_active, _run_process
+        global _run_active, _run_process, _tv_pass_active
         try:
             env = os.environ.copy()
             env["MEDIAREDUCER_CONFIG"] = str(CONFIG_PATH)
@@ -2626,10 +2632,18 @@ def run_script(mode_override: str | None = None, manual: bool = False,
                     # season side sat out its delay while the movies went, and
                     # since the seasons' share is subtracted from the movie
                     # target first, the run freed less than it was asked for.
-                    _tv_report = _run_tv_cleanup_pass(_tv_pass_cfg,
-                                                      execute=_tv_exec,
-                                                      immediate=manual,
-                                                      run_started_at=_run_started_at)
+                    with _run_lock:
+                        _tv_pass_active = True
+                        _tv_pass_done.clear()
+                    try:
+                        _tv_report = _run_tv_cleanup_pass(_tv_pass_cfg,
+                                                          execute=_tv_exec,
+                                                          immediate=manual,
+                                                          run_started_at=_run_started_at)
+                    finally:
+                        with _run_lock:
+                            _tv_pass_active = False
+                            _tv_pass_done.set()
                 else:
                     _stamp_tv_share(0)
             except Exception as e:
@@ -2637,19 +2651,36 @@ def run_script(mode_override: str | None = None, manual: bool = False,
                 _stamp_tv_share(0)
 
             if _run_stop_requested.is_set():
+                _mark_progress_terminal("stopped", "Run stopped.", force=False)
                 return
 
-            proc = subprocess.Popen(
-                ["python3", "-u", str(SCRIPT_PATH)],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            with _run_lock:
-                _run_process = proc
-                if _run_stop_requested.is_set() and proc.poll() is None:
-                    proc.terminate()
-            returncode = proc.wait()
+            # B19: Capture engine stderr into logs/engine-stderr.log instead of
+            # DEVNULL so even early/import-time crashes leave a traceback on disk.
+            _stderr_fh = None
+            try:
+                _err_dir = logs_dir()
+                _err_dir.mkdir(parents=True, exist_ok=True)
+                _stderr_fh = open(_err_dir / "engine-stderr.log", "a", encoding="utf-8")
+            except OSError:
+                _stderr_fh = None
+            try:
+                proc = subprocess.Popen(
+                    ["python3", "-u", str(SCRIPT_PATH)],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=_stderr_fh if _stderr_fh is not None else subprocess.DEVNULL,
+                )
+                with _run_lock:
+                    _run_process = proc
+                    if _run_stop_requested.is_set() and proc.poll() is None:
+                        proc.terminate()
+                returncode = proc.wait()
+            finally:
+                if _stderr_fh is not None:
+                    try:
+                        _stderr_fh.close()
+                    except OSError:
+                        pass
             stopped = _run_stop_requested.is_set()
             if stopped:
                 _mark_progress_terminal("stopped", "Run stopped.", force=True)
@@ -2762,14 +2793,31 @@ def force_stop_script():
     signal until the kernel lets it go, so this waits for the process to
     actually die and reports what happened instead of assuming it worked."""
     with _run_lock:
-        active, proc = _run_active, _run_process
+        active, proc, tv_active = _run_active, _run_process, _tv_pass_active
         if not active:
             return False, "No active run."
         _run_stop_requested.set()
     if proc is None:
+        if tv_active:
+            # B69: An in-process TV season pass is executing before engine.py
+            # spawns. _run_stop_requested tells it to stop between seasons/files;
+            # wait briefly for it to unwind and mark progress.json terminal.
+            _tv_pass_done.wait(timeout=FORCE_STOP_WAIT_S)
+            _mark_progress_terminal(
+                "stopped",
+                "Run force-stopped during TV cleanup. Deletions already made are permanent.",
+                force=True,
+            )
+            if _tv_pass_done.is_set():
+                return True, "Run stopped during TV cleanup. Settings unlock as soon as the dashboard refreshes."
+            return False, (
+                "Stop was signalled, but the in-process TV cleanup pass is still waiting "
+                "on a network or storage call.")
         # Flagged active but the process was never assigned: the launcher is in
         # the window between claiming the run and Popen returning. The stop
-        # request set above makes it bail there, so this is already handled.
+        # request set above makes it bail there; still stamp progress terminal.
+        _mark_progress_terminal(
+            "stopped", "Run force-stopped before the engine started.", force=True)
         return True, "The run was stopping before it started; nothing to kill."
     if proc.poll() is not None:
         return True, "The run had already ended; the dashboard will catch up."
@@ -2809,23 +2857,31 @@ def _graceful_shutdown(signum, frame):
         # A second signal (or an impatient orchestrator); exit now.
         raise SystemExit(0)
     _shutting_down = True
-    proc = _run_process
-    if _run_active and proc is not None and proc.poll() is None:
+    with _run_lock:
+        active = _run_active
+        proc = _run_process
+        tv_active = _tv_pass_active
+    if active and (tv_active or (proc is not None and proc.poll() is None)):
         print("Shutdown: stopping the active run cleanly before exit…", flush=True)
         try:
-            stop_script()                       # SIGTERM → engine's graceful path
+            stop_script()                       # SIGTERM → engine's graceful path / season cleanup stop
         except Exception as e:
-            print(f"Shutdown: stop_script failed ({e}); terminating engine directly.", flush=True)
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-        # poll() (not wait()) so we don't race the worker thread's own wait(): the
-        # worker reaps the child and poll() then sees the cached returncode.
+            print(f"Shutdown: stop_script failed ({e}); signalling directly.", flush=True)
+            _run_stop_requested.set()
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        # B20: Wait for BOTH an in-process TV season pass (unlink → deleted.log)
+        # and/or an engine subprocess inside the 8s grace window.
         deadline = time.time() + 8
-        while proc.poll() is None and time.time() < deadline:
-            time.sleep(0.1)
-        print("Shutdown: engine exited; app shutting down.", flush=True)
+        if tv_active:
+            _tv_pass_done.wait(timeout=max(0.0, deadline - time.time()))
+        if proc is not None:
+            while proc.poll() is None and time.time() < deadline:
+                time.sleep(0.1)
+        print("Shutdown: active run exited; app shutting down.", flush=True)
     raise SystemExit(0)
 
 
@@ -2929,9 +2985,12 @@ def run_summary_sync(timeout: int = 600, *, defer_reconcile: bool = False) -> tu
         with _run_lock:
             _summary_active = False
             # Consume a summary queued while this sync one held the flag —
-            # run_summary() answered its caller "queued", so it must actually happen.
-            queued = _summary_queued and not _run_active
-            _summary_queued = False
+            # EXCEPT when defer_reconcile=True (the caller is handing straight
+            # off to run_script(); starting run_summary() here would steal
+            # _summary_active and drop a Redline/manual run, B37).
+            queued = _summary_queued and not _run_active and not defer_reconcile
+            if queued:
+                _summary_queued = False
         _restart_schedule_clock()
         if queued:
             run_summary()
@@ -2946,6 +3005,7 @@ def run_summary_sync(timeout: int = 600, *, defer_reconcile: bool = False) -> tu
 # Summary-class background job: it shares _summary_active so it can never overlap a
 # real run or a Summary, and it queues behind one that's already in flight.
 _reconcile_queued = None   # (refetch: bool, trigger: str) waiting for the active job
+_reconcile_held_lock = threading.Lock()
 _reconcile_held = None      # a refetch reconcile held because a needed server was down
 # A queue rebuild is running or about to. _summary_active alone cannot say so —
 # a plain Summary refresh sets it too — and the difference is what the page
@@ -3029,12 +3089,22 @@ def _reconcile_worker(refetch: bool, trigger: str) -> None:
     # the reconcile movie-only, which is what it always was.
     rid = None
     try:
-        order = _reconcile_season_order(load_config())
+        rec_cfg = load_config()
+        order = _reconcile_season_order(rec_cfg)
         if order is not None:
             rid = time.time()
             _stamp_tv_season_order(order, rid)
             _TV_PASS_PLAN.clear()
             _TV_PASS_PLAN.update(run=rid, order=order)
+        elif not _tv_cleanup_armed(rec_cfg):
+            # B67: TV cleanup was turned off (or disarmed) — drop stale TV marks
+            # and reset tv_share to 0 so the movie reconcile covers the full deficit.
+            st = _tv_cleanup_state()
+            if st.get("marked"):
+                st["marked"] = {}
+                _save_tv_cleanup_state(st)
+            _stamp_tv_share(0)
+            _TV_PASS_PLAN.clear()
     except Exception:
         rid = None
     try:
@@ -3078,18 +3148,13 @@ def run_reconcile(*, refetch: bool, trigger: str) -> None:
 # Plan-affecting settings that reconcile in place on save. PURE keys recompute from
 # the snapshot with no server call; REFETCH keys change a protection SOURCE, so the
 # reconcile re-fetches the live protected/favorite sets first.
-#
-# No TV_* key is here, and that is not an omission. The movie queue is STORED, so
-# nothing recomputes it on read and a save has to rebuild it. Seasons are not
-# stored at all — _tv_eligible_entries derives them from the snapshot against the
-# current config every time they are read — so the next status poll already
-# reflects a saved TV change and a reconcile would rebuild nothing. Adding one
-# here would spawn a run whose first act is to filter TV rows back out
-# (reconcile_from_snapshot is movie-only by design) and redo the movie queue for
-# nothing. test_settings_take_effect_on_save pins both halves.
+# TV settings are included so turning TV cleanup off or changing TV scoring/eligibility
+# rebuilds the shared pool split, TV season marks, and tv_share alongside the movie queue.
 _RECONCILE_PURE_KEYS = (
     "SCORE_BALANCE", "GRACE_PERIOD_DAYS", "MAX_IMDB_RATING", "NEAR_TIE_PTS",
     "QUALITY_BIAS", "MAX_STALENESS_MONTHS", "SKIP_UNPLAYED_MOVIES", "MOVIE_CLEANUP_ENABLED",
+    "TV_CLEANUP_ENABLED", "TV_SEASON_ELIGIBILITY", "TV_MAX_SEASON_EPISODES",
+    "TV_WATCH_WEIGHT", "TV_SERIES_WATCH_BUMP",
     "HEADROOM_GB", "REDLINE_GB", "REDLINE_ONLY_MODE", "MAX_LIBRARY_GB",
 )
 _RECONCILE_REFETCH_KEYS = (
@@ -3119,18 +3184,26 @@ def _reconcile_after_save(old_cfg: dict, new_cfg: dict, *, source: str) -> str:
     no collections/favorites to honor), with Cleanup/arming blocked meanwhile."""
     global _reconcile_held
     pure = any(_plan_value_changed(old_cfg.get(k), new_cfg.get(k)) for k in _RECONCILE_PURE_KEYS)
-    refetch = any(_plan_value_changed(old_cfg.get(k), new_cfg.get(k)) for k in _RECONCILE_REFETCH_KEYS)
-    if not (pure or refetch) or not _has_monitored_dirs(new_cfg):
+    new_refetch = any(_plan_value_changed(old_cfg.get(k), new_cfg.get(k)) for k in _RECONCILE_REFETCH_KEYS)
+    if not (pure or new_refetch) or not _has_monitored_dirs(new_cfg):
         return "none"
+    with _reconcile_held_lock:
+        prev_held = _reconcile_held
+    # Preserve any previously-held protection refetch across subsequent pure-key
+    # saves so a pure reconcile never stamps new protection settings onto stale data.
+    prev_refetch = bool(prev_held and prev_held[0])
+    refetch = new_refetch or prev_refetch
     if refetch and not _refresh_connection_health_cache(new_cfg, probe=True).get("critical_ok", False):
         # Hold it: the Connections check (just refreshed) flags the down server, and
         # _retry_held_reconcile fires this once the connection recovers or the server
         # is disabled. Coalesce with any earlier held request (either wanting a
         # refetch keeps it).
-        prev = _reconcile_held
-        _reconcile_held = ((prev[0] if prev else False) or refetch, source)
+        with _reconcile_held_lock:
+            _reconcile_held = (True, source)
         return "held_connection"
-    _reconcile_held = None            # a change that reconciled supersedes a held one
+    with _reconcile_held_lock:
+        if _reconcile_held == prev_held:
+            _reconcile_held = None            # a change that reconciled supersedes a held one
     run_reconcile(refetch=refetch, trigger=source)
     return "started"
 
@@ -3143,19 +3216,27 @@ def _retry_held_reconcile(cfg: dict | None = None) -> bool:
     re-save or a passing Connections check applies it sooner. Returns True if it
     launched a reconcile."""
     global _reconcile_held
-    if not _reconcile_held:
+    with _reconcile_held_lock:
+        held = _reconcile_held
+    if not held:
         return False
     cfg = cfg or load_config()
     if not _has_monitored_dirs(cfg):
-        _reconcile_held = None
+        with _reconcile_held_lock:
+            if _reconcile_held == held:
+                _reconcile_held = None
         return False
-    refetch, trigger = _reconcile_held
+    refetch, trigger = held
     # If both servers are off there's nothing to re-fetch; a pure recompute applies
     # the change; otherwise require the connection to be healthy before re-fetching.
     needs_server = refetch and (cfg.get("USE_PLEX") or cfg.get("USE_JELLYFIN"))
     if needs_server and not _refresh_connection_health_cache(cfg, probe=True).get("critical_ok", False):
         return False
-    _reconcile_held = None
+    with _reconcile_held_lock:
+        if _reconcile_held != held:
+            # A newer save updated _reconcile_held while our probe ran; keep it.
+            return False
+        _reconcile_held = None
     run_reconcile(refetch=needs_server, trigger=trigger)
     return True
 
@@ -3170,6 +3251,7 @@ _IMDB_TSV_MAX_BYTES = 512 * 1024 * 1024
 def _download_imdb_gz(url: str) -> bytes:
     """Fetch and decompress the ratings archive with hard size caps on both
     the download and its decompressed output."""
+    url = shared.require_http_url(url)
     with urllib.request.urlopen(url, timeout=120) as resp:
         gz_data = resp.read(_IMDB_GZ_MAX_BYTES + 1)
     if len(gz_data) > _IMDB_GZ_MAX_BYTES:
@@ -3385,13 +3467,16 @@ def disk_stats() -> dict | None:
 
 
 def _coerce_float(value) -> tuple[float | None, bool]:
-    """Return (number, ok)."""
-    if value is None:
+    """Return (finite_number, ok). Rejects bool, NaN, and +/-inf."""
+    if value is None or isinstance(value, bool):
         return None, False
     try:
-        return float(value), True
+        num = float(value)
     except (TypeError, ValueError):
         return None, False
+    if not math.isfinite(num):
+        return None, False
+    return num, True
 
 
 
@@ -3743,28 +3828,7 @@ def _space_threshold_state(cfg: dict | None = None, disk: dict | None = None,
 
 def _find_appdata_file(base: str | Path, *names: str) -> Path | None:
     """Locate a config marker under a mounted appdata directory."""
-    base = Path(base)
-    for d in (base, base / "config"):
-        for name in names:
-            p = d / name
-            try:
-                if p.exists():
-                    return p
-            except OSError:
-                pass
-    try:
-        if base.exists():
-            for root, dirs, files in os.walk(base):
-                rel = Path(root).relative_to(base)
-                if len(rel.parts) >= 4:
-                    dirs[:] = []
-                    continue
-                for name in names:
-                    if name in files:
-                        return Path(root) / name
-    except OSError:
-        pass
-    return None
+    return shared.find_appdata_file(base, *names)
 
 
 def _configured_connection_values(cfg: dict | None = None) -> dict:
@@ -4215,10 +4279,26 @@ def _plex_series_inventory(conn: dict) -> list | None:
                 except (TypeError, ValueError):
                     pass
                 # A show with no Location still needs a folder: derive the
-                # series dir from an episode file (file → season dir → series).
+                # series dir from an episode file. Only climb two levels when
+                # the episode's parent looks like a season subfolder (or its
+                # grandparent matches the show title) — flat Plex libraries
+                # (/data/tv/Show/S01E01.mkv) keep `parent` as the series dir
+                # instead of climbing into the library root (B68).
                 if not show["path"] and first_file:
                     parent = PurePosixPath(first_file).parent
-                    show["path"] = str(parent.parent if parent.parent.name else parent)
+                    is_season_dir = bool(re.match(
+                        r"^(?:season\s*\d+|s\d+|specials?)$",
+                        parent.name.strip(), re.I))
+                    norm_title = _norm_series_title(show["title"])
+                    gp_matches_show = bool(
+                        norm_title and parent.parent.name
+                        and _norm_series_title(parent.parent.name).startswith(norm_title)
+                        and not _norm_series_title(parent.name).startswith(norm_title)
+                    )
+                    if (is_season_dir or gp_matches_show) and parent.parent.name:
+                        show["path"] = str(parent.parent)
+                    else:
+                        show["path"] = str(parent)
     except Exception:
         return None
     rows = []
@@ -4282,10 +4362,15 @@ def _merge_tv_sources(jf_rows: list | None, px_rows: list | None) -> list:
         k = _key(r)
         i = _imdb(r)
         base = by_imdb.get(i) if i else None
-        if base is None:
+        if base is None and k[0]:
             base = by_title.get(k)
             if base is not None and i and _imdb(base) and _imdb(base) != i:
                 base = None   # same title and year, different shows
+        # B68: Do not merge a second Jellyfin series row into a row that already
+        # carries a jf_source_id (either already merged with another Jellyfin row
+        # or itself a Jellyfin-only row); keep duplicate Jellyfin rows separate.
+        if base is not None and base.get("jf_source_id"):
+            base = None
         if base is None:
             while k in by_title:
                 k = (k[0], k[1], id(r))
@@ -4391,9 +4476,11 @@ def _annotate_tv_imdb(rows: list) -> None:
 def _norm_series_title(title) -> str:
     """A join key for one series named by three systems. Sonarr, Tautulli and
     Jellyfin all carry the show's display title but disagree on punctuation and
-    case, so the key is lowercased alphanumerics with runs of everything else
-    collapsed to single spaces."""
-    return re.sub(r"[^a-z0-9]+", " ", str(title or "").lower()).strip()
+    case, so the key is NFKC-normalized, casefolded Unicode word characters
+    (preserving non-Latin scripts) with punctuation/underscores collapsed to
+    single spaces."""
+    norm = unicodedata.normalize("NFKC", str(title or "")).casefold()
+    return re.sub(r"[^\w]+|_", " ", norm, flags=re.UNICODE).strip()
 
 
 def _new_series_agg() -> dict:
@@ -4425,9 +4512,19 @@ def _tautulli_series_watch(conn: dict) -> dict:
         if not rows:
             break
         for r in rows:
-            if not isinstance(r, dict) or not r.get("grandparent_title"):
+            if not isinstance(r, dict):
                 continue
-            agg = out.setdefault(_norm_series_title(r["grandparent_title"]), _new_series_agg())
+            gpk = r.get("grandparent_rating_key")
+            gpk_str = str(gpk).strip() if gpk is not None and str(gpk).strip() else ""
+            if gpk_str:
+                key_name = f"plex:{gpk_str}"
+            elif r.get("grandparent_title"):
+                key_name = _norm_series_title(r["grandparent_title"])
+                if not key_name:
+                    continue
+            else:
+                continue
+            agg = out.setdefault(key_name, _new_series_agg())
             agg["plays"] += 1
             user = r.get("user_id") if r.get("user_id") is not None else r.get("user")
             if user is not None and str(user).strip():
@@ -4477,26 +4574,54 @@ def _jellyfin_series_watch(url: str, key: str, strict: bool = False) -> dict:
         try:
             favs = _jellyfin_get(url, key, f"/Users/{uid}/Items", {
                 "IncludeItemTypes": "Series", "Recursive": "true",
-                "Filters": "IsFavorite",
+                "Filters": "IsFavorite", "Fields": "ProviderIds",
             }, timeout=20)
             if not isinstance(favs, dict):
                 raise RuntimeError("empty favorites answer")
             for it in favs.get("Items") or []:
-                if isinstance(it, dict) and it.get("Name"):
-                    favorites.add(_norm_series_title(it["Name"]))
+                if not isinstance(it, dict):
+                    continue
+                has_id = False
+                if it.get("Id"):
+                    favorites.add(f"jellyfin:{str(it['Id']).strip()}")
+                    has_id = True
+                prov = it.get("ProviderIds") or {}
+                imdb = next((str(v).strip().lower() for k, v in prov.items()
+                             if str(k).lower() == "imdb" and v), "")
+                if imdb.startswith("tt"):
+                    favorites.add(f"imdb:{imdb}")
+                    has_id = True
+                norm = _norm_series_title(it.get("Name")) if it.get("Name") else ""
+                if norm and it.get("ProductionYear"):
+                    try:
+                        favorites.add(f"ty:{norm}:{int(it['ProductionYear'])}")
+                        has_id = True
+                    except (TypeError, ValueError):
+                        pass
+                if norm and not has_id:
+                    favorites.add(f"t:{norm}")
         except Exception:
             if strict:
                 raise RuntimeError("a Jellyfin favorites query did not answer")
         data = _jellyfin_get(url, key, f"/Users/{uid}/Items", {
             "IncludeItemTypes": "Episode", "Recursive": "true",
-            "Filters": "IsPlayed", "Fields": "SeriesName,ParentIndexNumber",
+            "Filters": "IsPlayed", "Fields": "SeriesName,SeriesId,ParentIndexNumber",
         }, timeout=30)
         if not isinstance(data, dict):
             raise RuntimeError("a Jellyfin played-episodes query did not answer")
         for it in data.get("Items") or []:
-            if not isinstance(it, dict) or not it.get("SeriesName"):
+            if not isinstance(it, dict):
                 continue
-            agg = out.setdefault(_norm_series_title(it["SeriesName"]), _new_series_agg())
+            sid = str(it.get("SeriesId") or "").strip()
+            if sid:
+                key_name = f"jellyfin:{sid}"
+            elif it.get("SeriesName"):
+                key_name = _norm_series_title(it["SeriesName"])
+                if not key_name:
+                    continue
+            else:
+                continue
+            agg = out.setdefault(key_name, _new_series_agg())
             ud = it.get("UserData") or {}
             try:
                 it_plays = max(1, int(ud.get("PlayCount") or 0))
@@ -4557,13 +4682,35 @@ def _plex_protected_series_titles(conn: dict, names) -> set:
             if not isinstance(kids, dict):
                 raise RuntimeError("Plex's collection members did not answer")
             for kid in (kids.get("MediaContainer") or {}).get("Metadata") or []:
-                if isinstance(kid, dict) and kid.get("title"):
-                    out.add(_norm_series_title(kid["title"]))
+                if not isinstance(kid, dict):
+                    continue
+                has_id = False
+                rk = kid.get("ratingKey")
+                if rk is not None and str(rk).strip():
+                    out.add(f"plex:{str(rk).strip()}")
+                    has_id = True
+                for guid_obj in _as_list(kid.get("Guid")):
+                    gid = str((guid_obj or {}).get("id") or "").strip().lower() if isinstance(guid_obj, dict) else ""
+                    if gid.startswith("imdb://"):
+                        imdb = gid[7:]
+                        if imdb.startswith("tt"):
+                            out.add(f"imdb:{imdb}")
+                            has_id = True
+                norm = _norm_series_title(kid.get("title")) if kid.get("title") else ""
+                if norm and kid.get("year"):
+                    try:
+                        out.add(f"ty:{norm}:{int(kid['year'])}")
+                        has_id = True
+                    except (TypeError, ValueError):
+                        pass
+                if norm and not has_id:
+                    out.add(f"t:{norm}")
     return out
 
 
 def _jellyfin_protected_series_titles(url: str, key: str, names) -> set:
-    """Normalized titles of every SERIES inside the named Jellyfin box sets."""
+    """Protection keys (series ID, IMDb ID, title+year, or fallback bare title)
+    of every SERIES inside the named Jellyfin box sets."""
     if not names:
         return set()
     wanted = {str(n) for n in names}
@@ -4578,15 +4725,35 @@ def _jellyfin_protected_series_titles(url: str, key: str, names) -> set:
         if not isinstance(box, dict) or str(box.get("Name") or "") not in wanted \
                 or not box.get("Id"):
             continue
-        kids = _jellyfin_get(url, key, "/Items", {"ParentId": box["Id"]}, timeout=15)
+        kids = _jellyfin_get(url, key, "/Items",
+                             {"ParentId": box["Id"], "Fields": "ProviderIds"}, timeout=15)
         if not isinstance(kids, dict):
             # An empty body must raise here too — the box-set list answered,
             # but its MEMBERS are the protection; reading them as absent
             # unprotects the whole set.
             raise RuntimeError("Jellyfin's box-set members did not answer")
         for kid in kids.get("Items") or []:
-            if isinstance(kid, dict) and kid.get("Type") == "Series" and kid.get("Name"):
-                out.add(_norm_series_title(kid["Name"]))
+            if not isinstance(kid, dict) or kid.get("Type") != "Series":
+                continue
+            has_id = False
+            if kid.get("Id"):
+                out.add(f"jellyfin:{str(kid['Id']).strip()}")
+                has_id = True
+            prov = kid.get("ProviderIds") or {}
+            imdb = next((str(v).strip().lower() for k, v in prov.items()
+                         if str(k).lower() == "imdb" and v), "")
+            if imdb.startswith("tt"):
+                out.add(f"imdb:{imdb}")
+                has_id = True
+            norm = _norm_series_title(kid.get("Name")) if kid.get("Name") else ""
+            if norm and kid.get("ProductionYear"):
+                try:
+                    out.add(f"ty:{norm}:{int(kid['ProductionYear'])}")
+                    has_id = True
+                except (TypeError, ValueError):
+                    pass
+            if norm and not has_id:
+                out.add(f"t:{norm}")
     return out
 
 
@@ -4654,19 +4821,38 @@ def _annotate_tv_watch(rows: list, cfg: dict, strict: bool = False) -> None:
         return max(found, key=lambda g: (g["plays"], g["last_played"])) if found else empty
 
     for row in rows:
-        keys = list(dict.fromkeys(
+        title_keys = list(dict.fromkeys(
             k for k in [_norm_series_title(row.get("title"))]
             + [_norm_series_title(t) for t in (row.get("alt_titles") or [])] if k))
-        a, b = _richest(taut, keys), _richest(jf, keys)
+        taut_keys = ([str(row["source_id"])] if row.get("source_id") else []) + title_keys
+        jf_keys = ([str(row["jf_source_id"])] if row.get("jf_source_id") else []) + title_keys
+        a, b = _richest(taut, taut_keys), _richest(jf, jf_keys)
         row["plays"] = max(a["plays"], b["plays"])
         row["users"] = max(len(a["users"]), len(b["users"]))
         row["last_played"] = max(a["last_played"], b["last_played"])
         row["tv_episodes_watched"] = max(len(a["eps"]), len(b["eps"]))
-        # Protection by ANY name the show goes by — a favorite on one server or
-        # a collection on the other shields the one set of files.
-        if any(k in jf_favs for k in keys):
+        # Protection by server ID, IMDb ID, (title, year), or fallback bare title
+        # so same-title distinct shows (e.g. 1978 vs 2004) never cross-contaminate.
+        prot_keys = []
+        if row.get("source_id"):
+            prot_keys.append(str(row["source_id"]))
+        if row.get("jf_source_id"):
+            prot_keys.append(str(row["jf_source_id"]))
+        row_imdb = str(row.get("imdb_id") or "").strip().lower()
+        if row_imdb.startswith("tt"):
+            prot_keys.append(f"imdb:{row_imdb}")
+        row_year = row.get("year")
+        for tk in title_keys:
+            if row_year:
+                try:
+                    prot_keys.append(f"ty:{tk}:{int(row_year)}")
+                except (TypeError, ValueError):
+                    pass
+            prot_keys.append(f"t:{tk}")
+            prot_keys.append(tk)
+        if any(k in jf_favs for k in prot_keys):
             row["favorite"] = True
-        if any(k in protected for k in keys):
+        if any(k in protected for k in prot_keys):
             row["protected"] = True
 
         for season in row.get("tv_seasons") or []:
@@ -4971,11 +5157,16 @@ def _tv_season_plan(tv_rows: list, cfg: dict, now: float | None = None) -> dict:
     return {"order": order, "excluded": excluded}
 
 
+_store_reset_epoch = 0
+
+
 def _refresh_tv_inventory(cfg: dict) -> int | None:
     """Fetch the media servers' TV inventory and replace the snapshot's TV
     rows. Returns the row count, or None when nothing was fetched (not
     configured / no answer) — in which case the stored rows are LEFT ALONE,
     so a server blip doesn't empty the TV view it filled yesterday."""
+    with _run_lock:
+        start_epoch = _store_reset_epoch
     rows = _tv_inventory_rows(cfg)
     if rows is None:
         return None
@@ -4983,8 +5174,13 @@ def _refresh_tv_inventory(cfg: dict) -> int | None:
         _resolve_tv_scope(rows, cfg)
         _annotate_tv_watch(rows, cfg)
         _annotate_tv_imdb(rows)
-    with db.transaction(db_path()) as conn:
-        db.replace_tv_series(conn, rows)
+    with _run_lock:
+        # B49: If a reset or cache clear occurred while we were fetching over
+        # HTTP, discard the stale inventory instead of resurrecting deleted rows.
+        if _store_reset_epoch != start_epoch:
+            return None
+        with db.transaction(db_path()) as conn:
+            db.replace_tv_series(conn, rows)
     return len(rows)
 
 
@@ -5449,6 +5645,76 @@ def _tv_pass_plan_for_run(cfg: dict, effective_mode: str | None):
     return _is_cleanup_mode(effective_mode)
 
 
+_TV_HISTORY_COLLAPSE_FLOOR = 5
+_TV_HISTORY_COLLAPSE_RATIO = 0.25
+
+
+def _tv_season_watched(season: dict) -> bool:
+    if not isinstance(season, dict):
+        return False
+    return bool((season.get("eps_watched") or 0) > 0 or (season.get("last_played") or 0) > 0)
+
+
+def _tv_row_match_keys(row: dict) -> list[str]:
+    keys: list[str] = []
+    for k in ("source_id", "jf_source_id"):
+        v = str(row.get(k) or "").strip()
+        if v:
+            keys.append(v)
+    imdb = str(row.get("imdb_id") or "").strip().lower()
+    if imdb.startswith("tt"):
+        keys.append(f"imdb:{imdb}")
+    p = str(row.get("path") or "").strip()
+    if p:
+        keys.append(f"path:{p}")
+    t = _norm_series_title(row.get("title"))
+    if t:
+        keys.append(f"ty:{t}:{row.get('year') or ''}")
+    return keys
+
+
+def _tv_watch_history_collapse(old_rows: list | None, new_rows: list | None) -> tuple[int, int] | None:
+    """(watched_before, watched_now) over TV seasons present in both snapshots
+    when the fresh pass's watched-season count collapses below
+    _TV_HISTORY_COLLAPSE_RATIO of the prior snapshot (mirrors engine.py B14)."""
+    new_by_key: dict[str, dict[int, dict]] = {}
+    for row in new_rows or []:
+        if not isinstance(row, dict) or row.get("media_type") != "tv":
+            continue
+        smap = {int(s["n"]): s for s in (row.get("tv_seasons") or [])
+                if isinstance(s, dict) and s.get("n") is not None}
+        if not smap:
+            continue
+        for mk in _tv_row_match_keys(row):
+            new_by_key.setdefault(mk, smap)
+
+    old_watched = new_watched = 0
+    for row in old_rows or []:
+        if not isinstance(row, dict) or row.get("media_type") != "tv":
+            continue
+        new_smap = None
+        for mk in _tv_row_match_keys(row):
+            if mk in new_by_key:
+                new_smap = new_by_key[mk]
+                break
+        if new_smap is None:
+            continue
+        for s in row.get("tv_seasons") or []:
+            if not isinstance(s, dict) or s.get("n") is None:
+                continue
+            sn = int(s["n"])
+            if sn not in new_smap or not _tv_season_watched(s):
+                continue
+            old_watched += 1
+            if _tv_season_watched(new_smap[sn]):
+                new_watched += 1
+    if old_watched < _TV_HISTORY_COLLAPSE_FLOOR:
+        return None
+    if new_watched >= old_watched * _TV_HISTORY_COLLAPSE_RATIO:
+        return None
+    return old_watched, new_watched
+
+
 def _run_tv_cleanup_pass(cfg: dict, *, execute: bool, immediate: bool = False,
                          run_started_at: float | None = None) -> dict:
     """The run's season side — fired with every engine run: refresh facts fail-closed,
@@ -5490,6 +5756,29 @@ def _run_tv_cleanup_pass(cfg: dict, *, execute: bool, immediate: bool = False,
         _stamp_tv_share(0)   # seasons will free nothing; the movie side covers it all
         print(f"TV cleanup: aborted fail-closed — {e}", flush=True)
         return _finish()
+
+    # B26: Guard against a watch-history reset (Tautulli/Jellyfin DB wiped) on
+    # the TV side, matching engine.py's B14 movie watch-history guard.
+    try:
+        _prev_snap, _snap_err = _read_library_snapshot()
+        _old_tv = [r for r in ((_prev_snap or {}).get("movies") or [])
+                   if isinstance(r, dict) and r.get("media_type") == "tv"]
+    except Exception:
+        _old_tv = []
+    _tv_drop = _tv_watch_history_collapse(_old_tv, rows)
+    if _tv_drop is not None:
+        _before_s, _now_s = _tv_drop
+        if execute:
+            report["aborted"] = (
+                f"TV watch history looks lost: {_before_s} seasons had been watched at the "
+                f"last scan, only {_now_s} now. Nothing was deleted. Restore watch history "
+                f"and run again, or run Simulate once to accept the reset."
+            )
+            _stamp_tv_share(0)
+            print(f"TV cleanup: aborted fail-closed — {report['aborted']}", flush=True)
+            return _finish()
+        print(f"TV cleanup: WARN watch history dropped from {_before_s} watched seasons to "
+              f"{_now_s} since the last scan — this Simulate accepts it.", flush=True)
 
     # The plan is built whether or not TV cleanup is on, and whether or not the
     # thresholds are safe to delete against. Off (or blocked) means seasons are
@@ -5577,6 +5866,7 @@ def _run_tv_cleanup_pass(cfg: dict, *, execute: bool, immediate: bool = False,
             _new_marked_bytes += int(e.get("size_bytes") or 0)
 
     if execute:
+        _held_delay_bytes = 0
         # Plan order (worst-kept first), never dict order.
         for e in plan["order"]:
             # Stop means stop: the engine's Stop button fires while THIS loop
@@ -5599,21 +5889,16 @@ def _run_tv_cleanup_pass(cfg: dict, *, execute: bool, immediate: bool = False,
                                               m.get("delay_days") or delay)
                 if not due_on or today < due_on:
                     report["held_by_delay"] += 1
+                    _held_delay_bytes += int(m.get("size_bytes") or e.get("size_bytes") or 0)
                     continue
             if _delete_tv_season(cfg, e, report):
                 del marked[k]
                 _gone_keys.add(k)
-        # The share was stamped from PRE-deletion disk numbers; the engine
-        # measures AFTER these deletions and would subtract the freed bytes a
-        # second time. Re-stamp with only the share still PENDING (marked,
-        # not yet deleted), so the two executors cover the deficit once.
-        # A VANISHED season leaves the pending share too: it was priced in at
-        # its server-reported size, frees nothing, and its mark is cleared —
-        # leaving its claim standing would have the engine subtract bytes no
-        # season will ever free.
-        if report["freed_bytes"] or report["vanished_bytes"]:
-            _stamp_tv_share(max(0, pool["tv_share_bytes"] - report["freed_bytes"]
-                                - report["vanished_bytes"]))
+        # B41: Re-stamp tv_share as ONLY the sum of size_bytes of still-pending
+        # delay-held seasons. Deleted, vanished, or skipped/partial seasons will
+        # not be freed by the TV side, so leaving their claim stamped would block
+        # movie cleanup from covering the remaining deficit.
+        _stamp_tv_share(_held_delay_bytes)
 
     # The order the engine merges minutes from now, minus the seasons this
     # pass just freed: their files are gone and the fresh disk numbers already
@@ -5710,16 +5995,28 @@ def _tv_season_relpaths(cfg: dict, sid: str, season_n,
             eps = (_jellyfin_get(url, key, f"/Shows/{jid}/Episodes",
                                  {"Fields": "Path,MediaSources"}, timeout=30) or {}).get("Items") or []
             for e in eps:
-                if not isinstance(e, dict) or not e.get("Path"):
+                if not isinstance(e, dict):
                     continue
                 try:
                     if int(e.get("ParentIndexNumber")) != int(season_n):
                         continue
                 except (TypeError, ValueError):
                     continue
-                want = next((_size(ms.get("Size")) for ms in e.get("MediaSources") or []
-                             if isinstance(ms, dict) and _size(ms.get("Size"))), 0)
-                files.append((str(e["Path"]), want))
+                # B68: Collect every distinct file path across MediaSources (so
+                # merged multi-version Jellyfin episodes do not orphan extra files)
+                # plus primary Path if not already listed.
+                seen_ep_paths = set()
+                ms_list = [ms for ms in (e.get("MediaSources") or []) if isinstance(ms, dict)]
+                for ms in ms_list:
+                    ms_path = str(ms.get("Path") or "").strip()
+                    if ms_path and ms_path not in seen_ep_paths:
+                        seen_ep_paths.add(ms_path)
+                        files.append((ms_path, _size(ms.get("Size"))))
+                primary = str(e.get("Path") or "").strip()
+                if primary and primary not in seen_ep_paths:
+                    want = next((_size(ms.get("Size")) for ms in ms_list if _size(ms.get("Size"))), 0)
+                    seen_ep_paths.add(primary)
+                    files.append((primary, want))
         elif sid.startswith("plex:"):
             url, token = conn.get("plex_url"), conn.get("plex_token")
             if not (url and token):
@@ -5961,6 +6258,8 @@ def _delete_tv_season(cfg: dict, entry: dict, report: dict) -> bool:
 
     season_files = []
     for rp, want in rels:
+        if _run_stop_requested.is_set():
+            return abort("stop requested")
         if not rp.parts or rp.is_absolute() or any(p in ("..", ".") for p in rp.parts):
             return abort(f"unsafe file path from the media server: {str(rp)!r}")
         target = series_dir.joinpath(*rp.parts)
@@ -6054,6 +6353,7 @@ def _json_request(url: str, headers: dict | None = None, timeout: int = 15,
     """One JSON round-trip. GET by default; pass method/payload for the write
     calls (Sonarr season unmonitor, rescan command). An empty response body
     reads as None."""
+    url = shared.require_http_url(url)
     hdrs = dict(headers or {})
     data = None
     if payload is not None:
@@ -6061,7 +6361,7 @@ def _json_request(url: str, headers: dict | None = None, timeout: int = 15,
         hdrs.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, headers=hdrs, data=data, method=method)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
+        raw = shared.read_bounded(resp).decode("utf-8")
         return json.loads(raw) if raw else None
 
 
@@ -6171,6 +6471,7 @@ def _servarr_app_at(probe_url: str) -> str | None:
     probe URL's base, and the *arr probes carry their key in a header."""
     base = probe_url.split("/api/", 1)[0].rstrip("/") + "/"
     try:
+        base = shared.require_http_url(base)
         req = urllib.request.Request(base, headers={"Accept": "text/html"})
         with urllib.request.urlopen(req, timeout=4) as resp:
             page = resp.read(65536).decode("utf-8", "replace")
@@ -6327,17 +6628,54 @@ _MEDIA_FP_LOCK = threading.Lock()
 # failure or a down server never wipes an active verdict) and replayed only
 # while its server stays enabled (deselecting Jellyfin retires its verdict).
 _MEDIA_PATH_VERDICT = {"sig": None, "servers": {}}
+_MEDIA_PATH_VERDICT_LOCK = threading.Lock()
+_VERDICT_CAPTURE = threading.local()
+
+
+@contextlib.contextmanager
+def _capture_verdict_updates():
+    """Capture media-path verdict updates in a thread-local buffer instead of
+    mutating global _MEDIA_PATH_VERDICT (used by unsaved /api/config/check and
+    pre-validation api_save_config probes, B35/B49)."""
+    prev = getattr(_VERDICT_CAPTURE, "buf", None)
+    buf = {"sig": None, "servers": {}}
+    _VERDICT_CAPTURE.buf = buf
+    try:
+        yield buf
+    finally:
+        _VERDICT_CAPTURE.buf = prev
+
+
+def _commit_captured_verdict(buf: dict | None) -> None:
+    if not buf:
+        return
+    with _MEDIA_PATH_VERDICT_LOCK:
+        for name, slot in (buf.get("servers") or {}).items():
+            _MEDIA_PATH_VERDICT["servers"][name] = slot
+        if buf.get("sig") is not None:
+            _MEDIA_PATH_VERDICT["sig"] = buf["sig"]
 
 
 def _monitor_dirs_signature(cfg: dict | None = None) -> str:
-    """Normalization-invariant signature of the monitored paths: the SAME
-    normalization a save applies, deduped and sorted — a posted form whose
-    dirs normalize to the saved value must never read as a change (that would
-    re-probe, and re-judge the media paths, on saves that changed nothing)."""
+    """Normalization-invariant signature of monitored paths AND media-server
+    inputs that affect wrong-library path matching (B35: changing server URLs,
+    keys, enabled toggles, or extensions must re-run _judge_media_paths)."""
     cfg = cfg or load_config()
-    dirs = {_normalize_library_path(d) for d in (cfg.get("MONITOR_DIRS") or [])
-            if str(d or "").strip()}
-    return json.dumps(sorted(d for d in dirs if d))
+    dirs = sorted({d for d in (_normalize_library_path(x) for x in (cfg.get("MONITOR_DIRS") or [])
+                               if str(x or "").strip()) if d})
+    conn = _effective_connection_values(cfg)
+    exts = sorted({str(e).strip().lower() for e in (cfg.get("MOVIE_EXTENSIONS") or []) if str(e).strip()})
+    payload = {
+        "dirs": dirs,
+        "use_plex": bool(cfg.get("USE_PLEX")),
+        "use_jellyfin": bool(cfg.get("USE_JELLYFIN")),
+        "tautulli_url": conn.get("tautulli_url") or "",
+        "tautulli_key": conn.get("tautulli_key") or "",
+        "jellyfin_url": conn.get("jellyfin_url") or "",
+        "jellyfin_key": conn.get("jellyfin_key") or "",
+        "exts": exts,
+    }
+    return json.dumps(payload, sort_keys=True)
 
 
 def _media_fingerprint_index() -> dict:
@@ -6398,10 +6736,13 @@ def _resolve_media_path_explained(path_str: str | None, expected_size=0):
     if not raw:
         return None, "empty path"
     library_root = Path(FILESYSTEM_CHECK_PATH)
-    library_s = str(library_root)
+    library_s = posixpath.normpath(str(library_root).replace("\\", "/"))
+    norm_raw = posixpath.normpath(raw)
 
     if raw == library_s or raw.startswith(library_s + "/"):
-        rel = raw[len(library_s):].lstrip("/")
+        if norm_raw != library_s and not norm_raw.startswith(library_s + "/"):
+            return None, f"path escapes {library_s}"
+        rel = norm_raw[len(library_s):].lstrip("/")
         candidate = library_root / rel if rel else library_root
         if candidate.exists():
             return candidate, f"already under {library_s}"
@@ -6413,7 +6754,7 @@ def _resolve_media_path_explained(path_str: str | None, expected_size=0):
         expected = int(expected_size) if expected_size else 0
     except (TypeError, ValueError):
         expected = 0
-    parts = [part for part in raw.split("/") if part]
+    parts = [part for part in norm_raw.split("/") if part and part not in (".", "..")]
     if len(parts) < 2:
         return None, "a bare name with no folder is never matched (it could be a different film)"
     idx = _media_fingerprint_index()
@@ -6731,12 +7072,7 @@ def _plex_items(container):
     return [items] if isinstance(items, dict) else (items or [])
 
 
-def _as_list(value):
-    if isinstance(value, list):
-        return value
-    if isinstance(value, dict):
-        return [value]
-    return []
+_as_list = shared.as_list
 
 
 def _plex_debug_movie(item: dict) -> dict:
@@ -7165,7 +7501,7 @@ def api_debug_tautulli_movies():
                     tmdb_id = guid.replace("tmdb://", "").strip()
                 elif guid.startswith("imdb://"):
                     imdb_id = guid.replace("imdb://", "").strip()
-        protected = bool(protected_names & set(c for c in colls if c))
+        protected = bool(protected_names & {c for c in colls if c})
         lines.append(f"    collections={colls or '(none)'} | protected={'YES' if protected else 'no'} "
                      f"(vs {sorted(protected_names) or '(none configured)'})")
         lines.append(f"    guids -> imdb={imdb_id or '(none)'} | tmdb={tmdb_id or '(none)'}")
@@ -7704,11 +8040,11 @@ def api_debug_cache():
         marked = sum(1 for e in entries.values() if isinstance(e, dict) and e.get("marked_at") is not None)
         lines.append(f"pending (deletion queue): schema={pend.get('schema')} | {len(entries)} entries | "
                      f"{marked} marked (delay clock running) | {len(entries) - marked} eligible")
-        stamp = pend.get("plan_config")
-        if isinstance(stamp, dict):
-            lines.append("  plan_config stamp: " + ", ".join(f"{k}={v}" for k, v in sorted(stamp.items())))
+        plan_stamp = pend.get("plan_config")
+        if isinstance(plan_stamp, dict):
+            lines.append("  plan_config stamp: " + ", ".join(f"{k}={v}" for k, v in sorted(plan_stamp.items())))
         else:
-            lines.append(f"  plan_config stamp: {stamp!r}")
+            lines.append(f"  plan_config stamp: {plan_stamp!r}")
         if pend.get("monitor_dirs") is not None:
             lines.append(f"  monitor_dirs: {pend.get('monitor_dirs')}")
         _cap = 200
@@ -7742,7 +8078,7 @@ def api_debug_cache():
     # Any top-level keys not covered above, so nothing in the store is hidden.
     _known = {"code_checksum", "last_cleanup_date", "library_snapshot", "pending",
               "dashboard_stats", "movies", "config_hash"}
-    other = sorted(k for k in cache.keys() if k not in _known)
+    other = sorted(k for k in cache if k not in _known)
     if other:
         lines.append("")
         lines.append("other keys: " + ", ".join(other))
@@ -7777,6 +8113,41 @@ _REPORT_SECRET_KEYS = ("TAUTULLI_API_KEY", "PLEX_TOKEN", "JELLYFIN_API_KEY",
 _DEBUG_TEXT_PATHS = ("/api/debug/", "/api/collections")
 
 
+def _secret_variants(secret: str, *, min_len: int = 1) -> list[str]:
+    """Raw, URL-encoded, and JSON-escaped encodings of a secret string,
+    ordered longest-first so replacements match encoded forms before substrings."""
+    v = str(secret or "").strip()
+    if len(v) < min_len:
+        return []
+    seen: list[str] = []
+    for cand in (v, quote(v, safe=""), quote_plus(v), json.dumps(v)[1:-1]):
+        if len(cand) >= min_len and cand not in seen:
+            seen.append(cand)
+    seen.sort(key=len, reverse=True)
+    return seen
+
+
+def _imdb_url_secret_variants(url: str, *, min_len: int = 1) -> list[str]:
+    """Extract credential/userinfo variants from a custom IMDB_RATINGS_URL."""
+    raw = str(url or "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return []
+    if not parsed.username and not parsed.password:
+        return []
+    out: list[str] = []
+    for piece in (raw, parsed.password or "", parsed.username or "",
+                  f"{parsed.username or ''}:{parsed.password or ''}"):
+        for cand in _secret_variants(piece, min_len=min_len):
+            if cand not in out:
+                out.append(cand)
+    out.sort(key=len, reverse=True)
+    return out
+
+
 @app.after_request
 def _scrub_debug_secrets(response):
     try:
@@ -7786,16 +8157,22 @@ def _scrub_debug_secrets(response):
             return response
         body = response.get_data(as_text=True)
         cfg = load_config()
-        found = False
+        replacements: list[tuple[str, str]] = []
         for key in _REPORT_SECRET_KEYS:
             value = cfg.get(key)
             for v in (value if isinstance(value, list) else [value]):
-                v = str(v or "").strip()
                 # Short values are not credentials and would maul ordinary text
                 # if replaced; every real key here is far longer.
-                if len(v) >= 8 and v in body:
-                    body = body.replace(v, f"<{key.lower()}>")
-                    found = True
+                for cand in _secret_variants(str(v or ""), min_len=8):
+                    replacements.append((cand, f"<{key.lower()}>"))
+        for cand in _imdb_url_secret_variants(str(cfg.get("IMDB_RATINGS_URL") or ""), min_len=4):
+            replacements.append((cand, "<imdb_ratings_url>"))
+        replacements.sort(key=lambda t: -len(t[0]))
+        found = False
+        for needle, placeholder in replacements:
+            if needle in body:
+                body = body.replace(needle, placeholder)
+                found = True
         if found:
             response.set_data(body)
     except Exception:
@@ -7821,14 +8198,20 @@ class _ReportSanitizer:
             # Python repr would scrub nothing. Each element is its own secret.
             values = value if isinstance(value, list) else [value]
             for v in values:
-                v = str(v or "").strip()
-                if v:
-                    self._scrub.append((v, f"<{key.lower()}>"))
+                for cand in _secret_variants(str(v or "")):
+                    self._scrub.append((cand, f"<{key.lower()}>"))
+        default_imdb_url = str(_CONFIG_DEFAULTS.get("IMDB_RATINGS_URL") or "").strip()
         for key in _REPORT_URL_KEYS:
             value = str(cfg.get(key) or "").strip()
-            if not value or key == "IMDB_RATINGS_URL":
+            if not value:
                 continue
-            self._scrub.append((value, f"<{key.lower()}>"))
+            if key == "IMDB_RATINGS_URL":
+                for cand in _imdb_url_secret_variants(value):
+                    self._scrub.append((cand, "<imdb_ratings_url>"))
+                if value == default_imdb_url:
+                    continue
+            for cand in _secret_variants(value):
+                self._scrub.append((cand, f"<{key.lower()}>"))
             try:
                 host = urlparse(value).hostname
             except Exception:
@@ -7955,7 +8338,14 @@ def _build_debug_report() -> str:
         value = cfg.get(key)
         if key in _REPORT_SECRET_KEYS:
             add(f"  {key} = {'<set>' if str(value or '').strip() else '(blank)'}")
-        elif key in _REPORT_URL_KEYS and key != "IMDB_RATINGS_URL":
+        elif key == "IMDB_RATINGS_URL":
+            _default_imdb = str(_CONFIG_DEFAULTS.get("IMDB_RATINGS_URL") or "").strip()
+            _raw_imdb = str(value or "").strip()
+            if _raw_imdb == _default_imdb:
+                add(f"  {key} = {_raw_imdb!r}")
+            else:
+                add(f"  {key} = {s.url(_raw_imdb)}")
+        elif key in _REPORT_URL_KEYS:
             _eff = str(_eff_urls.get(CONNECTION_FORM_FIELD_MAP.get(key, "")) or "").strip()
             if not str(value or "").strip() and _eff:
                 add(f"  {key} = {s.url(_eff)} (default — the saved field is blank)")
@@ -8404,13 +8794,19 @@ def _judge_media_paths(*, pre, use_plex, use_jellyfin, tautulli_connected,
         nonlocal _judged_any
         if media_path_compatibility and media_path_compatibility[-1].get("server") == _name:
             _c = media_path_compatibility[-1]
-            _MEDIA_PATH_VERDICT["servers"][_name] = {
+            slot = {
                 "compat": dict(_c),
                 "errors": list(errors[_e0:]),
                 "warnings": list(warnings[_w0:]),
                 "blocker": bool(_c.get("checked") and not _c.get("ok")),
                 "at": time.time(),
             }
+            _buf = getattr(_VERDICT_CAPTURE, "buf", None)
+            if _buf is not None:
+                _buf["servers"][_name] = slot
+            else:
+                with _MEDIA_PATH_VERDICT_LOCK:
+                    _MEDIA_PATH_VERDICT["servers"][_name] = slot
             _judged_any = True
 
     # One judgement, run per connected server. The messages are identical apart
@@ -8476,10 +8872,12 @@ def _judge_media_paths(*, pre, use_plex, use_jellyfin, tautulli_connected,
     # or it was down) keeps showing its RETAINED verdict — otherwise one
     # hiccup would flap an active error to "no problem" for exactly one
     # response and back on the next probe.
+    with _MEDIA_PATH_VERDICT_LOCK:
+        _retained_servers = dict(_MEDIA_PATH_VERDICT["servers"])
     for _name, _on in (("Plex/Tautulli", use_plex), ("Jellyfin", use_jellyfin)):
         if not _on or any(c.get("server") == _name for c in media_path_compatibility):
             continue
-        _slot = _MEDIA_PATH_VERDICT["servers"].get(_name)
+        _slot = _retained_servers.get(_name)
         if not _slot:
             continue
         media_path_compatibility.append(dict(_slot["compat"]))
@@ -8493,7 +8891,12 @@ def _judge_media_paths(*, pre, use_plex, use_jellyfin, tautulli_connected,
     # where no media server answered keeps retrying on later probes
     # instead of recording "nothing wrong" it never verified.
     if _judged_any:
-        _MEDIA_PATH_VERDICT["sig"] = _dirs_sig
+        _buf = getattr(_VERDICT_CAPTURE, "buf", None)
+        if _buf is not None:
+            _buf["sig"] = _dirs_sig
+        else:
+            with _MEDIA_PATH_VERDICT_LOCK:
+                _MEDIA_PATH_VERDICT["sig"] = _dirs_sig
     return media_path_compatibility, media_path_blocker
 
 
@@ -8541,9 +8944,11 @@ def _connection_health_state(cfg: dict | None = None, *, probe: bool = False,
     media_path_compatibility: list[dict] = []
     no_server_selected = not (use_plex or use_jellyfin)
     _dirs_sig = _monitor_dirs_signature(cfg)
+    with _MEDIA_PATH_VERDICT_LOCK:
+        _verdict_sig = _MEDIA_PATH_VERDICT["sig"]
     run_media_check = bool(probe and (media_paths is True
                                       or (media_paths is None
-                                          and _dirs_sig != _MEDIA_PATH_VERDICT["sig"])))
+                                          and _dirs_sig != _verdict_sig)))
     # Every probe below reads from here. Started together and awaited once, so a
     # save waits for the slowest server rather than the sum of all of them. The
     # media-path samplers ride along only when this probe re-judges the paths.
@@ -8763,8 +9168,10 @@ def _connection_health_state(cfg: dict | None = None, *, probe: bool = False,
         # keeps blocking) without the check's samples and library walk running
         # on every save. Check for Errors or a monitored-paths save re-judges.
         # Only servers still ENABLED replay; deselecting one retires its slot.
+        with _MEDIA_PATH_VERDICT_LOCK:
+            _replay_servers = dict(_MEDIA_PATH_VERDICT["servers"])
         for _name, _on in (("Plex/Tautulli", use_plex), ("Jellyfin", use_jellyfin)):
-            _slot = _MEDIA_PATH_VERDICT["servers"].get(_name)
+            _slot = _replay_servers.get(_name)
             if not _on or not _slot:
                 continue
             media_path_compatibility.append(dict(_slot["compat"]))
@@ -8914,13 +9321,30 @@ def _refresh_connection_health_cache(cfg: dict | None = None, *, probe: bool = T
             "required_tooltip": "Connection check failed.",
             "invalid_config": list(_CONFIG_FILE_ISSUES),
         }
-    with _connection_health_cache_lock:
-        _connection_health_cache.update({
-            "signature": sig,
-            "health": health,
-            "checked_at": time.time(),
-        })
+    if not getattr(_health_cache_defer_tls, "defer", False):
+        with _connection_health_cache_lock:
+            _connection_health_cache.update({
+                "signature": sig,
+                "health": health,
+                "checked_at": time.time(),
+            })
     return health
+
+
+_health_cache_defer_tls = threading.local()
+
+
+@contextlib.contextmanager
+def _defer_health_cache_writes():
+    """Suppress writes to _connection_health_cache inside the calling thread
+    until the caller commits them (used by api_save_config so rejected saves
+    never poison the global connection health cache)."""
+    prev = getattr(_health_cache_defer_tls, "defer", False)
+    _health_cache_defer_tls.defer = True
+    try:
+        yield
+    finally:
+        _health_cache_defer_tls.defer = prev
 
 
 def _kick_startup_health_check_and_summary(cfg: dict | None = None):
@@ -9003,16 +9427,8 @@ def _health_for_config_save(cfg: dict) -> dict:
     return _refresh_connection_health_cache(cfg, probe=True)
 
 
-def _norm_service_path(value: str | None) -> str:
-    raw = str(value or "").strip().replace("\\", "/")
-    raw = re.sub(r"/+", "/", raw)
-    return raw.rstrip("/").lower() if len(raw) > 1 else raw.lower()
-
-
-def _path_under_or_same(path: str | None, root: str | None) -> bool:
-    p = _norm_service_path(path)
-    r = _norm_service_path(root)
-    return bool(p and r and (p == r or p.startswith(r.rstrip("/") + "/")))
+_norm_service_path = shared.norm_service_path
+_path_under_or_same = shared.path_under_or_same
 
 
 def _detect_radarr_plex_section(cfg: dict | None = None) -> dict:
@@ -9376,9 +9792,25 @@ def last_run_epoch() -> float | None:
             return None
     return None
 
+def _format_epoch_for_last_run(epoch_seconds: float | int | None, fmt: str | None = None) -> str | None:
+    """Format an epoch timestamp to match browser prFormatEpoch(ts, false) so the
+    Dashboard Last Run card does not jump format on initial load (B8)."""
+    if epoch_seconds is None:
+        return None
+    dt = datetime.fromtimestamp(float(epoch_seconds))
+    fmt = _validate_display_time_format(fmt or _request_time_format())
+    if fmt == "24h":
+        return dt.strftime("%m/%d/%Y, %H:%M")
+    try:
+        return dt.strftime("%m/%d/%Y, %-I:%M %p")
+    except ValueError:
+        s = dt.strftime("%m/%d/%Y, %I:%M %p")
+        return s.replace(", 0", ", ", 1)
+
+
 def last_run_time() -> str | None:
     ts = last_run_epoch()
-    return _format_epoch_for_display(ts) if ts is not None else None
+    return _format_epoch_for_last_run(ts) if ts is not None else None
 
 _deleted_log_memo: tuple | None = None
 
@@ -9513,22 +9945,34 @@ def pending_count() -> int:
 
 
 def _unschedule_pending_marks() -> int:
-    """Null every running delay clock (marked_at) in the queue, keeping the
-    queue itself — it is the standing eligible deletion order in every mode,
-    and the engine's own satisfied-limits upkeep does exactly the same
-    (_revalidate_pending_marks). Returns how many marks were unscheduled.
+    """Null every running delay clock (marked_at) in the movie queue AND clear
+    TV season delay marks + tv_share, keeping the movie queue itself — it is the
+    standing eligible deletion order in every mode, and the engine's own
+    satisfied-limits upkeep does exactly the same (_revalidate_pending_marks).
+    Returns how many marks (movies + TV seasons) were unscheduled.
     Callers must ensure no run is active (the engine owns the queue during a
     run); the config-save path guards that by re-checking
-    _run_active/_summary_active under _run_lock right at the write. One targeted
-    UPDATE inside the WAL write transaction — every other table is untouched."""
+    _run_active/_summary_active under _run_lock right at the write."""
+    unscheduled = 0
     try:
         with _store_write() as conn:
             cur = conn.execute(
                 "UPDATE queue SET marked_at=NULL, delay_days=NULL "
                 "WHERE marked_at IS NOT NULL")
-            return cur.rowcount
+            unscheduled += cur.rowcount
     except Exception:
-        return 0
+        pass
+    try:
+        st = _tv_cleanup_state()
+        tv_marked = st.get("marked") or {}
+        if tv_marked:
+            unscheduled += len(tv_marked)
+            st["marked"] = {}
+            _save_tv_cleanup_state(st)
+            _stamp_tv_share(0)
+    except Exception:
+        pass
+    return unscheduled
 
 
 def _restart_pending_mark_clocks() -> int:
@@ -9614,12 +10058,13 @@ def _dismiss_autopause_note() -> tuple[bool, bool, str]:
     else, deliberately: a dismissal must not carry whatever is half-typed in the
     form on screen into config.json the way a full save would. Only the note
     goes; the mode it describes already changed and stays where it is."""
-    cfg = load_config()
-    if not cfg.get("_RUN_MODE_AUTOPAUSE_REASON"):
-        return True, False, ""
-    cfg.pop("_RUN_MODE_AUTOPAUSE_REASON", None)
-    if not save_config(cfg):
-        return False, False, "Could not write to /config — the note stays until that is fixed."
+    with _config_io_lock:
+        cfg = load_config()
+        if not cfg.get("_RUN_MODE_AUTOPAUSE_REASON"):
+            return True, False, ""
+        cfg.pop("_RUN_MODE_AUTOPAUSE_REASON", None)
+        if not save_config(cfg):
+            return False, False, "Could not write to /config — the note stays until that is fixed."
     return True, True, ""
 
 
@@ -9680,7 +10125,9 @@ _PLAN_CONFIG_KEYS = (
     "HEADROOM_GB", "REDLINE_GB", "REDLINE_ONLY_MODE", "MAX_LIBRARY_GB",
     "GRACE_PERIOD_DAYS", "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES",
     "MAX_IMDB_RATING", "SCORE_BALANCE", "NEAR_TIE_PTS", "QUALITY_BIAS",
-    "MAX_STALENESS_MONTHS", "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED", "_SCORING_CURVES",
+    "MAX_STALENESS_MONTHS", "MOVIE_EXTENSIONS", "MOVIE_CLEANUP_ENABLED",
+    "TV_CLEANUP_ENABLED", "TV_SEASON_ELIGIBILITY", "TV_MAX_SEASON_EPISODES",
+    "TV_WATCH_WEIGHT", "TV_SERIES_WATCH_BUMP", "_SCORING_CURVES",
 )
 
 
@@ -9691,7 +10138,7 @@ def _plan_config_value(cfg: dict, key: str):
     from those curves."""
     if key == "_SCORING_CURVES":
         return SCORING_FINGERPRINT
-    if key == "MOVIE_CLEANUP_ENABLED":
+    if key in ("MOVIE_CLEANUP_ENABLED", "TV_CLEANUP_ENABLED"):
         # The engine stamps the EFFECTIVE bool (absent means OFF), so compare
         # like with like — comparing the raw file value read a hand-edited
         # config with the key deleted as stale forever, ghosting Automatic
@@ -9744,7 +10191,7 @@ def _pending_plan_current(cfg: dict, *, use_saved_file: bool = True) -> bool:
         pass
 
     def _norm(value):
-        if value is None or isinstance(value, bool) or isinstance(value, str):
+        if value is None or isinstance(value, (bool, str)):
             return value
         if isinstance(value, list):
             return sorted(str(x) for x in value)
@@ -9849,7 +10296,7 @@ def pending_deletion_entries(cfg: dict | None = None, *, with_lines: bool = True
     # The display format is one config value; resolve it once, not per entry.
     _fmt = _request_time_format() if with_lines else None
     out = []
-    for i, (path, e) in enumerate(raw.items(), start=1):
+    for path, e in raw.items():
         if not isinstance(e, dict):
             continue
         try:
@@ -10162,6 +10609,246 @@ def favicon():
                                mimetype="image/x-icon", max_age=86400)
 
 
+_RP_STEP_INDEX = {
+    "checking": 0, "library": 1, "scanning": 2,
+    "simulating": 3, "deleting": 3, "done": 4,
+}
+_RP_SKIPPED_BY_MODE = {"debug_cleanup": [1, 2], "debug_info": [1, 2]}
+_RP_TRIGGER_MAP = {
+    "scheduled daily": "Scheduled daily",
+    "REDLINE": "Redline",
+    "LIBRARY CAP": "Library Size Cap",
+}
+
+
+def _build_initial_progress_view(p: dict | None, cleanup_state: dict) -> dict:
+    """Server-side mirror of dashboard.js renderProgress() so the Dashboard run
+    panel renders its real last-run state on first paint with no Idle/0 flash (B8)."""
+    if cleanup_state.get("space_satisfied"):
+        idle_msg = "No runs yet — space limits are satisfied."
+    elif cleanup_state.get("simulate_disabled"):
+        idle_msg = "No runs yet — finish setup in Configuration, then start with Simulate."
+    else:
+        idle_msg = "No runs yet — start with Simulate to preview a cleanup."
+
+    base_steps = [
+        ("checking", "Log stage: CHECKING — connections, paths, disk and thresholds.", "Checking"),
+        ("library", "Log stage: READING LIBRARY — each server's catalog, then matching every entry to its file (the slow part).", "Reading library"),
+        ("scanning", "Log stages: SCORING and ELIGIBLE CANDIDATES — metadata, retention scores and the deletion order.", "Scoring"),
+        ("cleanup", "Log stage: SIMULATION or DELETIONS", "Cleanup"),
+        ("done", "Log stage: the run SUMMARY", "Done"),
+    ]
+
+    if not isinstance(p, dict) or not p.get("status"):
+        return {
+            "pill_label": "Idle",
+            "pill_tone": "is-neutral",
+            "trigger_text": "",
+            "msg": idle_msg,
+            "steps": [
+                {"step": s, "title": t, "label": lbl, "classes": "", "dot": str(i + 1), "is_cleanup": i == 3}
+                for i, (s, t, lbl) in enumerate(base_steps)
+            ],
+            "bar_label": "Ready",
+            "bar_pct": "",
+            "pct": 0,
+            "bar_classes": "",
+            "stage_key": "",
+            "current": "",
+            "scanned_text": "0",
+            "eligible_text": "0",
+            "deleted_label": "Deleted",
+            "deleted_text": "0",
+            "freed_label": "Freed",
+            "freed_text": "0.0 GB",
+            "issues": [],
+        }
+
+    status = str(p.get("status") or "")
+    phase = str(p.get("phase") or "checking")
+    mode = str(p.get("mode") or "")
+    active = status in ("starting", "running")
+    success = status == "done"
+    with_errors = success and bool(p.get("completed_with_errors"))
+    stopped = status == "stopped"
+    failed = status == "error"
+    interrupted = (not active) and (not success)
+    is_sim = mode == "debug_sim"
+    is_info = mode == "debug_info"
+    is_debug_cleanup = mode == "debug_cleanup"
+    terminal = not active
+
+    if active:
+        if is_debug_cleanup:
+            pill_label, pill_tone = "Debugging", "is-warning"
+        elif not is_sim and not is_info:
+            pill_label, pill_tone = "Cleaning", "is-danger"
+        else:
+            pill_label, pill_tone = "Running", "is-accent"
+    elif failed:
+        pill_label, pill_tone = "Failed", "is-danger"
+    elif with_errors:
+        pill_label, pill_tone = "Done · errors", "is-warning"
+    elif stopped:
+        pill_label, pill_tone = "Stopped", "is-danger"
+    else:
+        pill_label, pill_tone = "Done", "is-done"
+
+    trigger_raw = str(p.get("trigger") or "")
+    trigger_text = ""
+    if active and trigger_raw:
+        trigger_text = "· " + " + ".join(_RP_TRIGGER_MAP.get(x, x) for x in trigger_raw.split(" + "))
+
+    lead = str(p.get("message") or "").strip().split("\n")[0].strip()
+    msg = "" if failed else lead
+
+    cleanup_label = "Summary" if is_info else ("Debugging" if is_debug_cleanup else ("Simulating" if is_sim else "Deleting"))
+    active_idx = _RP_STEP_INDEX.get(phase, 0)
+    skipped_raw = _RP_SKIPPED_BY_MODE.get(mode)
+    if skipped_raw is None:
+        skipped_raw = p.get("skipped_stages") if isinstance(p.get("skipped_stages"), list) else []
+    skipped = set(skipped_raw)
+
+    steps = []
+    for i, (s, title, lbl) in enumerate(base_steps):
+        cls = []
+        dot = str(i + 1)
+        if i in skipped:
+            cls.append("is-skipped")
+            if active_idx > i:
+                cls.append("is-bridged")
+            dot = "–"
+        elif interrupted:
+            if i < active_idx:
+                cls.append("is-done")
+                dot = "✓"
+            elif i == active_idx:
+                cls.append("is-failed")
+                dot = "×"
+        elif terminal:
+            if success:
+                if i > 0:
+                    cls.append("is-warn-line" if (with_errors and i == 4) else "is-success-line")
+                if i == 4:
+                    cls.append("is-warn-end" if with_errors else "is-success-end")
+            if i <= active_idx or i == 4:
+                cls.append("is-done")
+                dot = "✓"
+        elif i < active_idx:
+            cls.append("is-done")
+            dot = "✓"
+        elif i == active_idx:
+            cls.append("is-active")
+        steps.append({
+            "step": s,
+            "title": title,
+            "label": cleanup_label if i == 3 else lbl,
+            "classes": " ".join(cls),
+            "dot": dot,
+            "is_cleanup": i == 3,
+        })
+
+    total_n = int(p.get("total") or 0)
+    scanned_n = int(p.get("scanned") or 0)
+    target_b = int(p.get("target_bytes") or 0)
+    freed_b = int(p.get("bytes_freed") or 0)
+    has_denom = (phase == "scanning" and total_n > 0) or (phase in ("deleting", "simulating") and target_b > 0)
+    stage_key = f"{phase}:{'n' if has_denom else 'c'}" if active else status
+
+    pct = 0.0
+    bar_label = ""
+    bar_pct = ""
+    if active:
+        if phase == "scanning":
+            bar_label = "Scoring movies"
+            bar_pct = f"{scanned_n:,} / {total_n:,}" if total_n else ""
+            pct = 92.0 if (total_n and scanned_n >= total_n) else ((scanned_n / total_n) * 92.0 if total_n else 0.0)
+        elif phase in ("deleting", "simulating"):
+            bar_label = "Freeing space (dry run)" if is_debug_cleanup else ("Simulating cleanup" if is_sim else "Freeing space")
+            bar_pct = (f"{_format_reclaimed_size(freed_b)} / {_format_reclaimed_size(target_b)}"
+                       if target_b else _format_reclaimed_size(freed_b))
+            pct = 92.0 if (target_b and freed_b >= target_b) else (min(1.0, freed_b / target_b) * 92.0 if target_b else 0.0)
+        elif phase == "checking":
+            bar_label = "Checking connections"
+        elif phase == "library":
+            rtot = int(p.get("resolve_total") or 0)
+            rdone = int(p.get("resolved") or 0)
+            bar_label = "Reading library"
+            bar_pct = f"{rdone:,} / {rtot:,}" if rtot else ""
+            pct = 50.0 + (rdone / rtot) * 42.0 if rtot else 0.0
+        else:
+            bar_label = "Working"
+    elif interrupted:
+        pct = 0.0
+        bar_label = "Run failed" if failed else "Run stopped"
+    else:
+        pct = 100.0
+        bar_label = "Done — with errors" if with_errors else "Done"
+
+    shown_pct = max(0, min(100, round(pct)))
+    bar_cls = []
+    if active and not terminal:
+        bar_cls.append("is-running")
+    if terminal and success:
+        bar_cls.append("is-done")
+
+    current = ""
+    if active:
+        if phase in ("deleting", "simulating") and p.get("current_title"):
+            current = ("Would remove: " if is_sim else "Removing: ") + str(p.get("current_title"))
+        elif phase == "scanning":
+            current = "Checking ratings, watch history and protection"
+        elif phase == "library":
+            current = ("Measuring library size on disk…" if is_info
+                       else ("Matching each title to its file…" if int(p.get("resolve_total") or 0)
+                             else "Measuring the library and fetching the movie list…"))
+        elif phase == "checking":
+            current = "Checking connections, paths, disk and thresholds"
+
+    issues = []
+    if failed:
+        stage_name = str(p.get("stage") or "")
+        issues.append({
+            "cls": "rp-issue-fatal",
+            "mark": "×",
+            "line": lead or "The run stopped before it finished.",
+            "note": f"Failed during {stage_name} — this stage name appears in the log." if stage_name else "",
+        })
+    for issue in (p.get("issues") if isinstance(p.get("issues"), list) else []):
+        if not isinstance(issue, dict):
+            continue
+        sev = issue.get("severity")
+        issues.append({
+            "cls": "rp-issue-error" if sev == "error" else "rp-issue-warning",
+            "mark": "!",
+            "line": str(issue.get("line") or issue.get("label") or ""),
+            "note": str(issue.get("note") or ""),
+        })
+
+    deleted_total = int(p.get("deleted") or 0) + int(p.get("seasons_deleted") or 0)
+    freed_total = int(p.get("bytes_freed") or 0) + int(p.get("seasons_bytes_freed") or 0)
+    return {
+        "pill_label": pill_label,
+        "pill_tone": pill_tone,
+        "trigger_text": trigger_text,
+        "msg": msg,
+        "steps": steps,
+        "bar_label": bar_label,
+        "bar_pct": bar_pct,
+        "pct": shown_pct,
+        "bar_classes": " ".join(bar_cls),
+        "stage_key": stage_key,
+        "current": current,
+        "scanned_text": "—" if 2 in skipped else f"{scanned_n:,}",
+        "eligible_text": f"{int(p.get('eligible') or 0):,}",
+        "deleted_label": "Would delete" if (is_sim or is_debug_cleanup) else "Deleted",
+        "deleted_text": f"{deleted_total:,}",
+        "freed_label": "Would free" if (is_sim or is_debug_cleanup) else "Freed",
+        "freed_text": _format_reclaimed_size(freed_total),
+        "issues": issues,
+    }
+
+
 @app.route("/")
 def dashboard():
     cfg  = load_config()
@@ -10170,6 +10857,8 @@ def dashboard():
     cleanup_state = _cleanup_button_state(cfg, disk)
     deleted = deleted_stats()
     stats = library_stats()
+    initial_progress = _read_progress_state()
+    rp = _build_initial_progress_view(initial_progress, cleanup_state)
     return render_template("dashboard.html",
                            run_mode=cfg.get("RUN_MODE", "paused"),
                            autopause_reason=(str(cfg.get("_RUN_MODE_AUTOPAUSE_REASON") or "")
@@ -10205,11 +10894,13 @@ def dashboard():
                            deleted_count=deleted["count"],
                            deleted_reclaimed_bytes=deleted["reclaimed_bytes"],
                            deleted_reclaimed_label=deleted["reclaimed_label"],
-                           marked_count=pending_count() + _tv_eligible_count(cfg),
+                           marked_count=pending_count() + len(_tv_marked_entries(cfg)) + _tv_eligible_count(cfg),
                            marked_imminent=_marked_imminent_count(cfg),
                            delete_forecast=pending_delete_forecast(cfg),
                            delete_delay_days=_delete_delay_days(cfg),
                            daily_run_time=_daily_run_time(cfg),
+                           initial_progress=initial_progress,
+                           rp=rp,
                            library_root=FILESYSTEM_CHECK_PATH)
 
 @app.route("/config")
@@ -10217,9 +10908,9 @@ def config_page():
     with open(DEFAULT_CFG_PATH) as _f:
         defaults = json.load(_f)
     cfg = load_config()
+    # B64: GET /config must not mutate config.json; the page posts to
+    # /api/onboarding/seen on load to record the visit under CSRF protection.
     connection_onboarding_active = _connection_onboarding_needed(cfg)
-    if connection_onboarding_active:
-        cfg = _mark_connection_onboarding_seen(cfg)
     disk = disk_stats()
     url_defaults = _connection_url_defaults(cfg)
     url_placeholders = {k: (url_defaults.get(k) or _GENERIC_URL_PLACEHOLDERS[k])
@@ -10253,6 +10944,7 @@ def config_page():
         monitor_lock_reason=_monitor_mode_lock_reason(cfg),
         notify_preview_reason=_notify_preview_reason(cfg),
         notify_test_reason=_notify_test_reason(cfg),
+        config_revision=_config_revision(cfg, scope="config"),
     )
 
 @app.route("/explorer")
@@ -10265,7 +10957,8 @@ def explorer():
     jellyfin_connected = bool(cfg.get("USE_JELLYFIN")) and bool(health.get("jellyfin_connected"))
     return render_template("deletion_score_explorer.html", config=page_cfg,
                            jellyfin_connected=jellyfin_connected, scoring=SCORING,
-                           run_active=_run_active)
+                           run_active=_run_active,
+                           config_revision=_config_revision(cfg, scope="score"))
 
 
 def _score_page_config(cfg: dict) -> dict:
@@ -10401,9 +11094,9 @@ def api_status():
         "deleted_count":           deleted["count"],
         "deleted_reclaimed_bytes": deleted["reclaimed_bytes"],
         "deleted_reclaimed_label": deleted["reclaimed_label"],
-        # Movies and seasons in one eligible order, one count — the same
-        # merged list the deletion-history window shows.
-        "marked_count":            _forecast["count"] + _tv_eligible_count(cfg),
+        # Movies and seasons (both marked and eligible) in one count — matching
+        # the merged list _pool_marked_entries() shows (B67).
+        "marked_count":            _forecast["count"] + len(_tv_marked_entries(cfg)) + _tv_eligible_count(cfg),
         # Redline-only: how many queue-front entries cover the current deficit
         # — the "marked" half of the dashboard's Marked & Queued button.
         "marked_imminent_count":   _marked_imminent_count(cfg),
@@ -10492,10 +11185,21 @@ def api_welcome_seen():
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)}), 500
 
-@app.route("/api/config/check", methods=["POST", "GET"])
+@app.route("/api/onboarding/seen", methods=["POST"])
+def api_onboarding_seen():
+    """Persist that the user visited the Configuration page (replaces GET /config write)."""
+    try:
+        _mark_connection_onboarding_seen()
+        return jsonify({"ok": True})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)}), 500
+
+
+@app.route("/api/config/check", methods=["POST"])
 def api_config_check():
     """Run a fast configuration health check for the Config page."""
-    cfg = load_config()
+    saved_cfg = load_config()
+    cfg = dict(saved_cfg)
     if request.method == "POST":
         posted = request.get_json(silent=True)
         if isinstance(posted, dict):
@@ -10515,20 +11219,23 @@ def api_config_check():
             # Match save semantics: scheme-normalize the posted URLs. Blank
             # URLs resolve to their defaults inside the health check itself.
             _normalize_saved_service_urls(cfg)
-    # Check for Errors is one of the media-path check's two triggers (the
-    # other is a save that changes the monitored paths): it always re-judges
-    # against the current disk, active error or not.
-    health = _connection_health_state(cfg, probe=True, media_paths=True)
-    # Cache both manual and automatic checks so highlighted override fields stay stable
-    # if the user leaves Config and returns, instead of falling back to the non-probed
-    # startup state. Keyed by the connection-related signature, so stale form values
-    # aren't reused after the saved config changes.
-    with _connection_health_cache_lock:
-        _connection_health_cache.update({
-            "signature": _connection_health_signature(cfg),
-            "health": health,
-            "checked_at": time.time(),
-        })
+    # B2 & B35: Only persist into _connection_health_cache and _MEDIA_PATH_VERDICT
+    # when checking the SAVED configuration. An unsaved form probe must never
+    # evict the saved config's cached health or poison the wrong-library verdict.
+    saved_sig = _connection_health_signature(saved_cfg)
+    posted_sig = _connection_health_signature(cfg)
+    is_saved_probe = (posted_sig == saved_sig)
+    if is_saved_probe:
+        health = _connection_health_state(cfg, probe=True, media_paths=True)
+        with _connection_health_cache_lock:
+            _connection_health_cache.update({
+                "signature": posted_sig,
+                "health": health,
+                "checked_at": time.time(),
+            })
+    else:
+        with _capture_verdict_updates():
+            health = _connection_health_state(cfg, probe=True, media_paths=True)
     return jsonify(health)
 
 
@@ -10977,69 +11684,116 @@ def api_save_score_config():
                 raise ValueError("Max staleness must be 1–120 months.")
             updates["MAX_STALENESS_MONTHS"] = _clamp_staleness_months(stale_val)
 
-        cfg = load_config()
-        _old_cfg = dict(cfg)   # pre-save values, for the reconcile's changed-key check
-        if "SKIP_UNPLAYED_MOVIES" in payload:
-            updates["SKIP_UNPLAYED_MOVIES"] = _coerce_bool(payload.get("SKIP_UNPLAYED_MOVIES"))
-        if "PROTECT_JELLYFIN_FAVORITES" in payload:
-            updates["PROTECT_JELLYFIN_FAVORITES"] = _coerce_bool(payload.get("PROTECT_JELLYFIN_FAVORITES"))
-        # The per-type cleanup switches live on the Filtering & Scoring page:
-        # movies off empties the deletion plan (a pure reconcile below), TV off
-        # stops the season plan preview from proposing seasons.
-        if "MOVIE_CLEANUP_ENABLED" in payload:
-            updates["MOVIE_CLEANUP_ENABLED"] = _coerce_bool(payload.get("MOVIE_CLEANUP_ENABLED"), default=False)
-        if "TV_CLEANUP_ENABLED" in payload:
-            updates["TV_CLEANUP_ENABLED"] = _coerce_bool(payload.get("TV_CLEANUP_ENABLED"), default=False)
-        # Disabled optional fields keep their last entered value so the grayed-out field
-        # still shows it (surviving restarts). Prefer the text still in the disabled
-        # input (posted as _<key>_LAST), then the value this save is disabling, then the
-        # memory on disk. Saving the field enabled clears its memory.
-        for _opt_key, _opt_clamp in (("MAX_IMDB_RATING", _clamp_max_imdb_rating),
-                                     ("NEAR_TIE_PTS", _clamp_near_tie_pts)):
-            if _opt_key not in updates:
-                continue
-            _last_key = f"_{_opt_key}_LAST"
-            if updates[_opt_key] is None:
-                _last = next((v for v in (_opt_clamp(payload.get(_last_key)),
-                                          _opt_clamp(cfg.get(_opt_key)),
-                                          _opt_clamp(cfg.get(_last_key)))
-                              if v is not None), None)
-                if _last is not None:
-                    updates[_last_key] = _last
+        with _config_io_lock:
+            cfg = load_config()
+            expected_rev = str(request.headers.get("X-Config-Revision") or "").strip()
+            if expected_rev and expected_rev != _config_revision(cfg, scope="score"):
+                return jsonify({
+                    "ok": False,
+                    "stale": True,
+                    "error": "Filtering & Scoring settings were updated in another tab. Reload the page to see the latest values before saving.",
+                    "config_revision": _config_revision(cfg, scope="score"),
+                }), 409
+            _old_cfg = dict(cfg)   # pre-save values, for the reconcile's changed-key check
+            if "SKIP_UNPLAYED_MOVIES" in payload:
+                updates["SKIP_UNPLAYED_MOVIES"] = _coerce_bool(payload.get("SKIP_UNPLAYED_MOVIES"))
+            if "PROTECT_JELLYFIN_FAVORITES" in payload:
+                updates["PROTECT_JELLYFIN_FAVORITES"] = _coerce_bool(payload.get("PROTECT_JELLYFIN_FAVORITES"))
+            # The per-type cleanup switches live on the Filtering & Scoring page:
+            # movies off empties the deletion plan (a pure reconcile below), TV off
+            # stops the season plan preview from proposing seasons.
+            if "MOVIE_CLEANUP_ENABLED" in payload:
+                updates["MOVIE_CLEANUP_ENABLED"] = _coerce_bool(payload.get("MOVIE_CLEANUP_ENABLED"), default=False)
+            if "TV_CLEANUP_ENABLED" in payload:
+                updates["TV_CLEANUP_ENABLED"] = _coerce_bool(payload.get("TV_CLEANUP_ENABLED"), default=False)
+            # Disabled optional fields keep their last entered value so the grayed-out field
+            # still shows it (surviving restarts). Prefer the text still in the disabled
+            # input (posted as _<key>_LAST), then the value this save is disabling, then the
+            # memory on disk. Saving the field enabled clears its memory.
+            for _opt_key, _opt_clamp in (("MAX_IMDB_RATING", _clamp_max_imdb_rating),
+                                         ("NEAR_TIE_PTS", _clamp_near_tie_pts)):
+                if _opt_key not in updates:
+                    continue
+                _last_key = f"_{_opt_key}_LAST"
+                if updates[_opt_key] is None:
+                    _last = next((v for v in (_opt_clamp(payload.get(_last_key)),
+                                              _opt_clamp(cfg.get(_opt_key)),
+                                              _opt_clamp(cfg.get(_last_key)))
+                                  if v is not None), None)
+                    if _last is not None:
+                        updates[_last_key] = _last
+                    else:
+                        cfg.pop(_last_key, None)
                 else:
                     cfg.pop(_last_key, None)
-            else:
-                cfg.pop(_last_key, None)
-        cfg.update(updates)
-        # Turning BOTH types off from this page leaves nothing for an armed
-        # Automatic Cleanup to delete, and the Configuration page's own gate
-        # cannot help — it is a different page, and this save never passes
-        # through it. So it drops to Monitor Only here, the same way a
-        # threshold or connection change does, with a reason the dashboard can
-        # explain. Refusing the save instead would make turning cleanup off
-        # require switching modes first, which is backwards for the safer
-        # direction of travel.
-        if (_is_cleanup_mode(cfg.get("RUN_MODE"))
-                and not (cfg.get("MOVIE_CLEANUP_ENABLED") or cfg.get("TV_CLEANUP_ENABLED"))):
-            cfg["RUN_MODE"] = "paused"
-            cfg["_RUN_MODE_AUTOPAUSE_REASON"] = ("neither movies nor TV shows are allowed to be "
-                                                 "cleaned up — allow a type in Filtering & Scoring, "
-                                                 "then re-enable Automatic Cleanup.")
-        if not save_config(cfg):
-            return _invalid_config_response() or (jsonify({
-                "ok": False, "error": "Save was refused — config.json changed on disk. Reload the page.",
-            }), 409)
+            cfg.update(updates)
+            # Turning BOTH types off from this page leaves nothing for an armed
+            # Automatic Cleanup to delete, and the Configuration page's own gate
+            # cannot help — it is a different page, and this save never passes
+            # through it. So it drops to Monitor Only here, the same way a
+            # threshold or connection change does, with a reason the dashboard can
+            # explain. Refusing the save instead would make turning cleanup off
+            # require switching modes first, which is backwards for the safer
+            # direction of travel.
+            if (_is_cleanup_mode(cfg.get("RUN_MODE"))
+                    and not (cfg.get("MOVIE_CLEANUP_ENABLED") or cfg.get("TV_CLEANUP_ENABLED"))):
+                cfg["RUN_MODE"] = "paused"
+                cfg["_RUN_MODE_AUTOPAUSE_REASON"] = ("neither movies nor TV shows are allowed to be "
+                                                     "cleaned up — allow a type in Filtering & Scoring, "
+                                                     "then re-enable Automatic Cleanup.")
+            # B36: Enabling TV_CLEANUP_ENABLED or widening TV season rules while
+            # Automatic Cleanup is armed must pause Automatic Cleanup so unpreviewed
+            # TV seasons are never deleted before a Simulate.
+            if _is_cleanup_mode(cfg.get("RUN_MODE")):
+                _old_tv_on = _coerce_bool(_old_cfg.get("TV_CLEANUP_ENABLED"), default=False)
+                _new_tv_on = _coerce_bool(cfg.get("TV_CLEANUP_ENABLED"), default=False)
+                _elig_rank = {"oldest": 0, "except_newest": 1, "all": 2}
+                _old_elig = _elig_rank.get(str(_old_cfg.get("TV_SEASON_ELIGIBILITY") or "oldest").lower(), 0)
+                _new_elig = _elig_rank.get(str(cfg.get("TV_SEASON_ELIGIBILITY") or "oldest").lower(), 0)
+                try:
+                    _old_eps = int(float(_old_cfg.get("TV_MAX_SEASON_EPISODES")
+                                         if _old_cfg.get("TV_MAX_SEASON_EPISODES") is not None
+                                         else TV_MAX_SEASON_EPISODES_DEFAULT))
+                except (TypeError, ValueError):
+                    _old_eps = TV_MAX_SEASON_EPISODES_DEFAULT
+                try:
+                    _new_eps = int(float(cfg.get("TV_MAX_SEASON_EPISODES")
+                                         if cfg.get("TV_MAX_SEASON_EPISODES") is not None
+                                         else TV_MAX_SEASON_EPISODES_DEFAULT))
+                except (TypeError, ValueError):
+                    _new_eps = TV_MAX_SEASON_EPISODES_DEFAULT
+                _eps_widened = (_old_eps > 0 and (_new_eps == 0 or _new_eps > _old_eps))
+                _tv_widened = ((not _old_tv_on and _new_tv_on)
+                               or (_new_tv_on and (_new_elig > _old_elig or _eps_widened)))
+                if _tv_widened:
+                    cfg["RUN_MODE"] = "paused"
+                    cfg["_RUN_MODE_AUTOPAUSE_REASON"] = (
+                        "TV cleanup scope widened — run Simulate to review the updated "
+                        "deletion plan, then re-enable Automatic Cleanup."
+                    )
+            if not save_config(cfg):
+                return _invalid_config_response() or (jsonify({
+                    "ok": False, "error": "Save was refused — config.json changed on disk. Reload the page.",
+                }), 409)
         # Rebuild the marked/eligible queue in place from the snapshot under the new
         # scoring/filter settings; no Simulate needed (favorites re-fetch from
         # Jellyfin; everything else is a pure recompute).
         reconcile = _reconcile_after_save(_old_cfg, cfg, source="filtering & scoring")
-        return jsonify({"ok": True, "config": _score_page_config(cfg), "reconcile": reconcile})
+        return jsonify({
+            "ok": True,
+            "config": _score_page_config(cfg),
+            "reconcile": reconcile,
+            "config_revision": _config_revision(cfg, scope="score"),
+        })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 400
 
 @app.route("/api/config", methods=["GET"])
 def api_get_config():
-    return jsonify(load_config())
+    cfg = load_config()
+    resp = jsonify(cfg)
+    resp.headers["X-Config-Revision"] = _config_revision(cfg, scope="config")
+    return resp
 
 
 @app.route("/api/config/reset", methods=["POST"])
@@ -11082,6 +11836,7 @@ def api_reset_config():
         CONFIG_PATH,
         out_dir / "progress.json",
         out_dir / "progress.json.tmp",
+        out_dir / "last_run_report.json",
     ]
     try:
         files.extend(out_dir.glob("progress.json.*.tmp"))  # pid-unique writer tmps
@@ -11091,6 +11846,7 @@ def api_reset_config():
     # Close the check→unlink window under _run_lock (see api_clear_cache): a run /
     # summary / reconcile starting between the checks above and the wipe would write
     # into the just-unlinked store. Hold the lock across a final re-check + the wipe.
+    global _reconcile_held, _reconcile_queued, _summary_queued, _store_reset_epoch
     errors = []
     with _run_lock:
         if _run_active or _summary_active:
@@ -11098,6 +11854,12 @@ def api_reset_config():
                 "ok": False,
                 "error": "A run started — try the reset again in a moment.",
             }), 409
+        _store_reset_epoch += 1
+        with _reconcile_held_lock:
+            _reconcile_held = None
+        _reconcile_queued = None
+        _summary_queued = False
+        _TV_PASS_PLAN.clear()
         for p in files:
             try:
                 p.unlink(missing_ok=True)
@@ -11108,18 +11870,18 @@ def api_reset_config():
         except OSError as e:
             errors.append(str(e))
         _drop_store_caches()
+        # Archive lastrun.log under _run_lock (B73) so a freshly started run cannot
+        # race the archive move.
+        _archive_lastrun_log(out_dir)
 
-    # lastrun.log drives the Last Run timestamp, the detailed-log window, and the
-    # run-stat jump targets; after a reset those must read as "no runs yet". It is
-    # archived into logs/ (never deleted). out_dir was captured above, BEFORE config.json
-    # was deleted; the helper takes it explicitly so it can't re-resolve to the default.
-    _archive_lastrun_log(out_dir)
-
-    # Return to the first-time (paused) default and drop stale in-memory caches.
+    # Return to the first-time (paused) default and drop stale in-memory caches (B35/B73).
     try:
         scheduler.pause_job("engine")
     except Exception:
         pass
+    with _MEDIA_PATH_VERDICT_LOCK:
+        _MEDIA_PATH_VERDICT["sig"] = None
+        _MEDIA_PATH_VERDICT["servers"].clear()
     with _connection_health_cache_lock:
         _connection_health_cache.update({"signature": None, "health": None, "checked_at": None})
     # Re-probe the post-reset defaults now: the red Configuration tab reads cached
@@ -11167,9 +11929,15 @@ def api_reset_invalid_config():
                     key = issue["key"]
                     if saved.get(key) == defaults.get(key):
                         for partner in partners.get(key, ()):
-                            saved[partner] = defaults[partner]
+                            if partner in defaults:
+                                saved[partner] = defaults[partner]
+                            else:
+                                saved.pop(partner, None)
                             fixed.append(partner)
-                    saved[key] = defaults[key]
+                    if key in defaults:
+                        saved[key] = defaults[key]
+                    else:
+                        saved.pop(key, None)
                     fixed.append(key)
             if fixed:
                 fixed = list(dict.fromkeys(fixed))
@@ -11298,6 +12066,47 @@ def _coerce_notify_fields(cfg: dict, saved_cfg: dict) -> None:
     cfg["NOTIFY_CUSTOM_URLS"] = [str(u).strip() for u in _custom if str(u).strip()]
 
 
+_SCORE_CONFIG_REV_KEYS = frozenset({
+    "GRACE_PERIOD_DAYS", "MAX_IMDB_RATING", "SCORE_BALANCE",
+    "SKIP_UNPLAYED_MOVIES", "PROTECT_JELLYFIN_FAVORITES",
+    "NEAR_TIE_PTS", "QUALITY_BIAS", "MAX_STALENESS_MONTHS",
+    "MOVIE_CLEANUP_ENABLED", "TV_CLEANUP_ENABLED",
+    "TV_SEASON_ELIGIBILITY", "TV_MAX_SEASON_EPISODES",
+    "TV_WATCH_WEIGHT", "TV_SERIES_WATCH_BUMP",
+    "_MAX_IMDB_RATING_LAST", "_NEAR_TIE_PTS_LAST",
+})
+_INFRASTRUCTURE_CONFIG_KEYS = frozenset({
+    "OUTPUT_DIR", "CHECK_PATH", "TAUTULLI_APPDATA", "RADARR_APPDATA", "SONARR_APPDATA",
+})
+_CLIENT_LAST_VALUE_KEYS = frozenset({
+    "_HEADROOM_GB_LAST", "_REDLINE_GB_LAST", "_MAX_LIBRARY_GB_LAST",
+    "_MAX_IMDB_RATING_LAST", "_NEAR_TIE_PTS_LAST",
+})
+_CLIENT_EDITABLE_CONFIG_KEYS = (
+    (frozenset(_CONFIG_DEFAULTS.keys()) | frozenset(notify.CONFIG_KEYS) | _CLIENT_LAST_VALUE_KEYS)
+    - _INFRASTRUCTURE_CONFIG_KEYS
+)
+
+
+def _config_revision(cfg: dict | None = None, *, scope: str = "config") -> str:
+    """Stable short revision token for optimistic concurrency control (B23).
+    Hashes only the user-editable keys owned by `scope` ('config' or 'score'),
+    so background onboarding markers or saves on the OTHER settings page never
+    cause false conflicts while stale-tab overwrites are rejected with 409."""
+    data = cfg if cfg is not None else load_config()
+    if scope == "score":
+        keys = _SCORE_CONFIG_REV_KEYS
+    else:
+        # Exclude RUN_MODE (handled explicitly by B16 concurrent auto-pause
+        # preservation) and TIME_ZONE (first-launch auto-detect) ONLY? No —
+        # include RUN_MODE and TIME_ZONE too so a stale tab cannot revert a
+        # real save from another tab! Exclude score fields (merged live).
+        keys = _CLIENT_EDITABLE_CONFIG_KEYS - _SCORE_CONFIG_REV_KEYS
+    subset = {k: data.get(k) for k in sorted(keys)}
+    blob = json.dumps(subset, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
 @app.route("/api/config", methods=["POST"])
 def api_save_config():
     try:
@@ -11306,11 +12115,19 @@ def api_save_config():
         blocked = _invalid_config_response()
         if blocked:
             return blocked
-        cfg = request.get_json(force=True)
-        if cfg is None:
+        raw_cfg = request.get_json(force=True)
+        if not isinstance(raw_cfg, dict):
             return jsonify({"ok": False, "error": "Invalid JSON"}), 400
+        # Filter incoming payload to the explicit user-editable allowlist so
+        # arbitrary keys and forged internal _-prefixed keys cannot be persisted.
+        cfg = {k: v for k, v in raw_cfg.items() if k in _CLIENT_EDITABLE_CONFIG_KEYS}
 
         saved_cfg = load_config()
+        for _rk in RADARR_SECTION_CACHE_KEYS:
+            if _rk in saved_cfg:
+                cfg[_rk] = saved_cfg[_rk]
+        if saved_cfg.get("_TIME_ZONE_AUTODETECTED"):
+            cfg["_TIME_ZONE_AUTODETECTED"] = True
         cfg = _preserve_connection_onboarding_flags(cfg, saved_cfg)
         # Filtering & Scoring lives on its own page (/explorer, saved via
         # /api/score-config). The Config form doesn't send those fields, so carry the
@@ -11398,17 +12215,15 @@ def api_save_config():
             and _threshold_snapshot(cfg) != _threshold_snapshot(saved_cfg)
         )
 
-        try:
-            headroom_gb = float(cfg.get("HEADROOM_GB"))
-        except (TypeError, ValueError):
+        headroom_gb, headroom_ok = _coerce_float(cfg.get("HEADROOM_GB"))
+        if not headroom_ok or headroom_gb is None:
             return jsonify({"ok": False, "error": "Headroom must be a number of GB (blank = 0)."}), 400
         if headroom_gb < 0:
             return jsonify({"ok": False, "error": "The Headroom target must be zero or greater."}), 400
 
         if cfg.get("REDLINE_GB") is not None:
-            try:
-                redline_gb = float(cfg.get("REDLINE_GB"))
-            except (TypeError, ValueError):
+            redline_gb, redline_ok = _coerce_float(cfg.get("REDLINE_GB"))
+            if not redline_ok or redline_gb is None:
                 return jsonify({"ok": False, "error": "Enter a Redline value or disable it."}), 400
             if redline_gb <= 0:
                 return jsonify({"ok": False, "error": "The Redline floor must be greater than zero, or turned off."}), 400
@@ -11426,9 +12241,8 @@ def api_save_config():
         # is armed, so nothing needs refusing here.
         cfg["REDLINE_ONLY_MODE"] = headroom_gb <= 0
 
-        try:
-            max_headroom_pct = float(cfg.get("MAX_HEADROOM_PCT", 15))
-        except (TypeError, ValueError):
+        max_headroom_pct, max_pct_ok = _coerce_float(cfg.get("MAX_HEADROOM_PCT", 15))
+        if not max_pct_ok or max_headroom_pct is None:
             return jsonify({"ok": False, "error": "Enter a valid safety percentage."}), 400
         if max_headroom_pct <= 0:
             return jsonify({"ok": False, "error": "The safety percentage must be greater than zero."}), 400
@@ -11438,11 +12252,8 @@ def api_save_config():
             return jsonify({"ok": False, "error": "The Headroom safety percentage cannot exceed 100."}), 400
 
         if cfg.get("MAX_LIBRARY_GB") is not None:
-            try:
-                cap_ok = float(cfg.get("MAX_LIBRARY_GB")) > 0
-            except (TypeError, ValueError):
-                cap_ok = False
-            if not cap_ok:
+            cap_val, cap_num_ok = _coerce_float(cfg.get("MAX_LIBRARY_GB"))
+            if not cap_num_ok or cap_val is None or cap_val <= 0:
                 return jsonify({"ok": False, "error": "Enter a Library Size Cap value or disable it."}), 400
 
 
@@ -11452,34 +12263,33 @@ def api_save_config():
         raw_delay = cfg.get("DELETE_DELAY_DAYS", 1)
         if _is_blank(raw_delay):
             raw_delay = 1
-        try:
-            delay_f = float(raw_delay)
-        except (TypeError, ValueError):
+        delay_f, delay_ok = _coerce_float(raw_delay)
+        if not delay_ok or delay_f is None:
             return jsonify({"ok": False, "error": "Deletion delay must be a whole number of days."}), 400
         if not delay_f.is_integer() or not 1 <= delay_f <= 365:
             return jsonify({"ok": False, "error": "Deletion delay must be a whole number of days from 1 to 365."}), 400
         cfg["DELETE_DELAY_DAYS"] = int(delay_f)
 
-        try:
-            grace = int(float(cfg.get("GRACE_PERIOD_DAYS", 30)))
-        except (TypeError, ValueError):
+        grace_f, grace_ok = _coerce_float(cfg.get("GRACE_PERIOD_DAYS", 30))
+        if not grace_ok or grace_f is None:
             return jsonify({"ok": False, "error": "Minimum age (grace period) must be a whole number of days."}), 400
+        grace = int(grace_f)
         if grace < 0:
             return jsonify({"ok": False, "error": "Minimum age (grace period) must be zero or greater."}), 400
         cfg["GRACE_PERIOD_DAYS"] = grace
-        try:
-            cfg["SCORE_BALANCE"] = max(0, min(100, round(float(cfg.get("SCORE_BALANCE", 50)))))
-        except (TypeError, ValueError):
+        bal_f, bal_ok = _coerce_float(cfg.get("SCORE_BALANCE", 50))
+        if not bal_ok or bal_f is None:
             return jsonify({"ok": False, "error": "Score balance must be a number from 0 to 100."}), 400
+        cfg["SCORE_BALANCE"] = max(0, min(100, round(bal_f)))
         raw_cutoff = cfg.get("MAX_IMDB_RATING")
         if not _is_blank(raw_cutoff):
-            try:
-                if float(raw_cutoff) <= 0:
-                    return jsonify({"ok": False, "error": "Maximum IMDb rating must be above 0 — disable it instead."}), 400
-            except (TypeError, ValueError):
+            cutoff_f, cutoff_ok = _coerce_float(raw_cutoff)
+            if not cutoff_ok or cutoff_f is None:
                 return jsonify({"ok": False, "error": "Maximum IMDb rating must be a number above 0, up to 10, or disabled."}), 400
+            if cutoff_f <= 0:
+                return jsonify({"ok": False, "error": "Maximum IMDb rating must be above 0 — disable it instead."}), 400
         cfg["MAX_IMDB_RATING"] = _clamp_max_imdb_rating(raw_cutoff)
-    
+
         cfg["PROTECT_JELLYFIN_FAVORITES"] = _coerce_bool(cfg.get("PROTECT_JELLYFIN_FAVORITES"))
         cfg["SKIP_UNPLAYED_MOVIES"] = _coerce_bool(cfg.get("SKIP_UNPLAYED_MOVIES"))
 
@@ -11517,35 +12327,24 @@ def api_save_config():
         _normalize_saved_service_urls(cfg)
         cfg["_SERVICE_URL_DEFAULTS"] = {k: v for k, v in _connection_url_defaults(cfg).items() if v}
 
-        # Connection health for this save; probed only when the answer could have
-        # moved (see _health_for_config_save). A run and the scheduler tick both
-        # re-probe and refuse to act on a failure, so this is not the safety net
-        # it once looked like; it just decided how long Save waited.
-        save_health = _health_for_config_save(cfg)
+        # Connection health for this save; probed without mutating global caches
+        # or spawning background DB writers until validation + save_config succeed (B49).
+        with _capture_verdict_updates() as _save_verdict_buf, _defer_health_cache_writes():
+            save_health = _health_for_config_save(cfg)
 
-        # A selected server whose API didn't connect on this save (bad credentials,
-        # unreachable, blank key) is deselected automatically; the user re-enables it
-        # after fixing the connection. Health is recomputed for the deselected state: an
-        # unchecked server is off, not an error, so its failure must not keep the UI red.
-        server_software_auto_disabled = []
-        if bool(cfg.get("USE_PLEX")) and not save_health.get("tautulli_connected"):
-            cfg["USE_PLEX"] = False
-            server_software_auto_disabled.append("Plex")
-        if bool(cfg.get("USE_JELLYFIN")) and not save_health.get("jellyfin_connected"):
-            cfg["USE_JELLYFIN"] = False
-            server_software_auto_disabled.append("Jellyfin")
-        if server_software_auto_disabled:
-            save_health = _refresh_connection_health_cache(cfg, probe=True)
-        # The TV inventory refreshes on save, while the probe that just ran is
-        # fresh: connect a media server, save, and the Filtering page's TV
-        # view fills. In its OWN thread: the inventory is every episode from
-        # every server plus the per-user watch sweeps — minutes of HTTP on a
-        # big library — and the save response must return immediately, not
-        # time the browser's fetch out.
-        if _tv_inventory_configured(cfg):
-            _tv_save_cfg = dict(cfg)
-            threading.Thread(target=lambda: _refresh_tv_inventory(_tv_save_cfg),
-                             daemon=True, name="tv-inventory-refresh").start()
+            # A selected server whose API didn't connect on this save (bad credentials,
+            # unreachable, blank key) is deselected automatically; the user re-enables it
+            # after fixing the connection. Health is recomputed for the deselected state: an
+            # unchecked server is off, not an error, so its failure must not keep the UI red.
+            server_software_auto_disabled = []
+            if bool(cfg.get("USE_PLEX")) and not save_health.get("tautulli_connected"):
+                cfg["USE_PLEX"] = False
+                server_software_auto_disabled.append("Plex")
+            if bool(cfg.get("USE_JELLYFIN")) and not save_health.get("jellyfin_connected"):
+                cfg["USE_JELLYFIN"] = False
+                server_software_auto_disabled.append("Jellyfin")
+            if server_software_auto_disabled:
+                save_health = _connection_health_state(cfg, probe=True)
         # A save is never rejected over connection state; it lands, dependent fields
         # re-lock from the fresh probe, and Automatic Cleanup is just never left armed on shaky ground:
         #   - API/connection edits while Automatic Cleanup was on force a pause (the changed values
@@ -11633,7 +12432,16 @@ def api_save_config():
                 }), 400
 
         # An empty MONITOR_DIRS is valid and means "manage nothing" until the
-        # user explicitly adds at least one monitored library path.
+        # user explicitly adds at least one monitored library path. Reject any
+        # '..' traversal or path that escapes the library root before normalizing.
+        raw_monitor_dirs = cfg.get("MONITOR_DIRS", [])
+        if raw_monitor_dirs is not None:
+            if not isinstance(raw_monitor_dirs, list):
+                return jsonify({"ok": False, "error": "Monitored directories must be a list of paths."}), 400
+            for _raw_dir in raw_monitor_dirs:
+                _s = str(_raw_dir or "").strip().replace("\\", "/")
+                if ".." in _s.split("/") or (_s and _normalize_library_path(_s) is None):
+                    return jsonify({"ok": False, "error": f"Monitored directories must stay inside {FILESYSTEM_CHECK_PATH}."}), 400
         _normalize_library_paths(cfg)
 
         base = Path(FILESYSTEM_CHECK_PATH).resolve(strict=False)
@@ -11693,10 +12501,10 @@ def api_save_config():
                 _clear_radarr_section_detection_cache(cfg)
 
         # Logging settings (Advanced)
-        try:
-            cfg["LOG_RETENTION_DAYS"] = max(0, int(float(cfg.get("LOG_RETENTION_DAYS", 30))))
-        except (TypeError, ValueError):
+        log_ret_f, log_ret_ok = _coerce_float(cfg.get("LOG_RETENTION_DAYS", 30))
+        if not log_ret_ok or log_ret_f is None:
             return jsonify({"ok": False, "error": "Keep run logs for: enter a whole number of days (0 = keep forever)."}), 400
+        cfg["LOG_RETENTION_DAYS"] = max(0, int(log_ret_f))
         cfg["KEEP_INTERRUPTED_LOGS"] = bool(cfg.get("KEEP_INTERRUPTED_LOGS"))
         cfg["DEBUG_MODE"] = bool(cfg.get("DEBUG_MODE"))
 
@@ -11704,10 +12512,10 @@ def api_save_config():
 
         # IMDb refresh interval: the file validator requires >= 1, so clamp here too —
         # otherwise a blank/0 saves fine, then the next load flags it and locks the app.
-        try:
-            cfg["IMDB_RATINGS_MAX_AGE_DAYS"] = max(1, int(float(cfg.get("IMDB_RATINGS_MAX_AGE_DAYS", 7))))
-        except (TypeError, ValueError):
+        imdb_age_f, imdb_age_ok = _coerce_float(cfg.get("IMDB_RATINGS_MAX_AGE_DAYS", 7))
+        if not imdb_age_ok or imdb_age_f is None:
             return jsonify({"ok": False, "error": "IMDb refresh interval must be a whole number of days (1 or more)."}), 400
+        cfg["IMDB_RATINGS_MAX_AGE_DAYS"] = max(1, int(imdb_age_f))
 
         # Server software (Plex / Jellyfin). Missing/wrong credentials never block a
         # save — the health check flags them, dependent features lock, and runs stay
@@ -11729,30 +12537,68 @@ def api_save_config():
         # killing it would cost the day's scan and notification for nothing.
         should_abort_active_run = (_is_cleanup_mode(saved_cfg.get("RUN_MODE"))
                                    and not _is_cleanup_mode(cfg.get("RUN_MODE")))
-        # Refresh the carried Filtering & Scoring fields from the CURRENT file, not the
-        # snapshot taken before the multi-second probes above; a /api/score-config save
-        # that landed mid-probe would otherwise be reverted by this write.
-        _latest_cfg = load_config()
-        for key in _carried_score_fields:
-            if key in _latest_cfg:
-                cfg[key] = _latest_cfg[key]
-        # Never persist a config the loader would flag. The form can't produce these,
-        # but a scripted POST could (HEADROOM_GB=1e999, a non-list MOVIE_EXTENSIONS, a
-        # non-string API key…); saved unchecked it would wedge every endpoint behind
-        # the "config.json was edited outside MediaReducer" lockout on next load.
-        _outgoing_issues = _config_file_issues(cfg)
-        if _outgoing_issues:
-            return jsonify({
-                "ok": False,
-                "error": "Save rejected — " + "; ".join(
-                    f"{i['key']} {i['message']}" for i in _outgoing_issues),
-                "invalid_config": _outgoing_issues,
-            }), 400
-        if not save_config(cfg):
-            # A hand edit landed between the entry guard and the write.
-            return _invalid_config_response() or (jsonify({
-                "ok": False, "error": "Save was refused — config.json changed on disk. Reload the page.",
-            }), 409)
+        # B16 & B71: Re-read under _config_io_lock right before persisting so
+        # concurrent writes during the multi-second probes (a /api/score-config
+        # save, an onboarding/timezone marker, or a scheduler safety auto-pause
+        # of Automatic Cleanup) are preserved instead of overwritten.
+        forced_pause_by_concurrent_demote = False
+        concurrent_autopause_reason = ""
+        with _config_io_lock:
+            _latest_cfg = load_config()
+            # B23: Reject stale Configuration tab saves with 409 when another
+            # tab saved newer Configuration settings since this tab loaded.
+            expected_rev = str(request.headers.get("X-Config-Revision") or "").strip()
+            if expected_rev and expected_rev != _config_revision(_latest_cfg, scope="config"):
+                # Allow a save where ONLY the scheduler's safety auto-pause
+                # changed RUN_MODE (B16 preserves that demotion cleanly below);
+                # reject if any other Configuration field changed.
+                _cmp_latest = dict(_latest_cfg, RUN_MODE=saved_cfg.get("RUN_MODE"))
+                if expected_rev != _config_revision(_cmp_latest, scope="config"):
+                    return jsonify({
+                        "ok": False,
+                        "stale": True,
+                        "error": "Settings were updated in another tab. Reload the page to see the latest values before saving.",
+                        "config_revision": _config_revision(_latest_cfg, scope="config"),
+                    }), 409
+            for key in _carried_score_fields:
+                if key in _latest_cfg:
+                    cfg[key] = _latest_cfg[key]
+            cfg = _preserve_connection_onboarding_flags(cfg, _latest_cfg)
+            if _latest_cfg.get("_TIME_ZONE_AUTODETECTED"):
+                cfg["_TIME_ZONE_AUTODETECTED"] = True
+            # If the scheduler (or a score-config save) safety-demoted Automatic
+            # Cleanup while this save was probing, keep that demotion and its
+            # explanation instead of silently re-arming Automatic Cleanup.
+            if (_latest_cfg.get("RUN_MODE") != saved_cfg.get("RUN_MODE")
+                    and _is_cleanup_mode(cfg.get("RUN_MODE"))
+                    and not _is_cleanup_mode(_latest_cfg.get("RUN_MODE"))):
+                cfg["RUN_MODE"] = _latest_cfg["RUN_MODE"]
+                if _latest_cfg.get("_RUN_MODE_AUTOPAUSE_REASON"):
+                    cfg["_RUN_MODE_AUTOPAUSE_REASON"] = _latest_cfg["_RUN_MODE_AUTOPAUSE_REASON"]
+                    concurrent_autopause_reason = str(_latest_cfg["_RUN_MODE_AUTOPAUSE_REASON"])
+                if _latest_cfg.get(RUN_MODE_USER_PAUSED_KEY):
+                    cfg[RUN_MODE_USER_PAUSED_KEY] = True
+                forced_pause_by_concurrent_demote = True
+            # Never persist a config the loader would flag. The form can't produce these,
+            # but a scripted POST could (HEADROOM_GB=1e999, a non-list MOVIE_EXTENSIONS, a
+            # non-string API key…); saved unchecked it would wedge every endpoint behind
+            # the "config.json was edited outside MediaReducer" lockout on next load.
+            _outgoing_issues = _config_file_issues(cfg)
+            if _outgoing_issues:
+                return jsonify({
+                    "ok": False,
+                    "error": "Save rejected — " + "; ".join(
+                        f"{i['key']} {i['message']}" for i in _outgoing_issues),
+                    "invalid_config": _outgoing_issues,
+                }), 400
+            if not save_config(cfg):
+                # A hand edit landed between the entry guard and the write.
+                return _invalid_config_response() or (jsonify({
+                    "ok": False, "error": "Save was refused — config.json changed on disk. Reload the page.",
+                }), 409)
+        # B49: Only commit global caches/verdicts and spawn TV inventory refresh
+        # AFTER validation and save_config(cfg) have both succeeded.
+        _commit_captured_verdict(_save_verdict_buf)
         if save_health is not None:
             with _connection_health_cache_lock:
                 _connection_health_cache.update({
@@ -11760,6 +12606,10 @@ def api_save_config():
                     "health": save_health,
                     "checked_at": time.time(),
                 })
+        if _tv_inventory_configured(cfg):
+            _tv_save_cfg = dict(cfg)
+            threading.Thread(target=lambda: _refresh_tv_inventory(_tv_save_cfg),
+                             daemon=True, name="tv-inventory-refresh").start()
         if should_abort_active_run and _run_cleanup:
             stop_script()
         # Any transition into or out of Automatic Cleanup resets the background clock to a FULL
@@ -11818,7 +12668,7 @@ def api_save_config():
         # mid-write does its own load/modify/save of the same file.
         pending_unscheduled = 0
         with _run_lock:
-            if (not _run_active and not _summary_active and pending_count()
+            if (not _run_active and not _summary_active and (pending_count() or _tv_marked_count())
                     and not _redline_only_mode_cfg(cfg)
                     and _threshold_snapshot(cfg) != _threshold_snapshot(saved_cfg)):
                 try:
@@ -11846,6 +12696,7 @@ def api_save_config():
         return jsonify({
             "ok": True,
             "config": cfg,
+            "config_revision": _config_revision(cfg, scope="config"),
             # The just-saved config's verdicts, so the page's radios are exact
             # the moment the save returns instead of one poll stale — computed
             # AFTER the write and the reconcile, which may have rebuilt or
@@ -11868,7 +12719,8 @@ def api_save_config():
             "run_mode_forced_off": setup_mode_lifecycle == "forced_off",
             "automatic_run_mode_paused": (forced_pause_for_api_change or forced_pause_for_tautulli
                                           or forced_pause_for_monitor_change
-                                          or forced_pause_for_threshold_change),
+                                          or forced_pause_for_threshold_change
+                                          or forced_pause_by_concurrent_demote),
             "automatic_run_mode_paused_reason": (
                 "connection settings changed."
                 if forced_pause_for_api_change else
@@ -11878,7 +12730,9 @@ def api_save_config():
                 if forced_pause_for_threshold_change else
                 (save_health.get("required_tooltip") if save_health else "")
                 or "the media server connection is not healthy."
-                if forced_pause_for_tautulli else ""
+                if forced_pause_for_tautulli else
+                (concurrent_autopause_reason or "Automatic Cleanup was paused while saving.")
+                if forced_pause_by_concurrent_demote else ""
             ),
             "radarr_cleanup_forced_disabled": radarr_cleanup_forced_disabled,
             "summary_refresh_started": summary_started,
@@ -11899,6 +12753,9 @@ def api_imdb_status():
     return jsonify(state)
 
 
+_imdb_download_lock = threading.Lock()
+
+
 @app.route("/api/imdb/download", methods=["POST"])
 def api_imdb_download():
     """Force-download the latest IMDb ratings TSV, throttled to once every 24 hours."""
@@ -11908,40 +12765,65 @@ def api_imdb_download():
     if _run_active:
         return _run_active_response(status=_imdb_download_state())
 
-    status = _imdb_download_state()
-    if status.get("exists") and status.get("download_locked"):
-        return jsonify({
-            "ok": False,
-            "message": "IMDb ratings were already downloaded within the last 24 hours.",
-            "status": status,
-        }), 429
+    with _imdb_download_lock:
+        if _run_active:
+            return _run_active_response(status=_imdb_download_state())
+        status = _imdb_download_state()
+        if status.get("exists") and status.get("download_locked"):
+            return jsonify({
+                "ok": False,
+                "message": "IMDb ratings were already downloaded within the last 24 hours.",
+                "status": status,
+            }), 429
 
-    try:
-        cfg = load_config()
-        url = _validate_imdb_url(cfg.get("IMDB_RATINGS_URL"))
-        target = imdb_ratings_path()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".tmp")
-
-        tsv_data = _download_imdb_gz(url)
-        if not tsv_data.startswith(b"tconst\taverageRating\tnumVotes"):
-            raise ValueError("Downloaded file did not look like the IMDb title.ratings.tsv dataset.")
-
-        tmp.write_bytes(tsv_data)
-        tmp.replace(target)
-
-        new_status = _imdb_download_state()
-        return jsonify({
-                "ok": True,
-            "message": f"IMDb ratings downloaded and extracted ({new_status.get('size_mb')} MB).",
-            "status": new_status,
-        })
-    except Exception as e:
+        tmp = None
         try:
-            imdb_ratings_path().with_name(imdb_ratings_path().name + ".tmp").unlink(missing_ok=True)
-        except Exception:
-            pass
-        return jsonify({"ok": False, "message": str(e), "status": _imdb_download_state()}), 400
+            cfg = load_config()
+            url = _validate_imdb_url(cfg.get("IMDB_RATINGS_URL"))
+            target = imdb_ratings_path()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+
+            tsv_data = _download_imdb_gz(url)
+            if not tsv_data.startswith(b"tconst\taverageRating\tnumVotes"):
+                raise ValueError("Downloaded file did not look like the IMDb title.ratings.tsv dataset.")
+            # B3: Verify UTF-8 decoding and at least one parseable rating row so
+            # a garbled download cannot overwrite title.ratings.tsv and lock the
+            # download button for 24 hours.
+            try:
+                _sample_text = tsv_data[:65536].decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                raise ValueError("Downloaded IMDb ratings file is not valid UTF-8.")
+            _valid_row = False
+            for _ln in _sample_text.splitlines()[1:]:
+                _parts = _ln.split("\t")
+                if len(_parts) >= 3:
+                    try:
+                        float(_parts[1])
+                        int(_parts[2].strip())
+                        _valid_row = True
+                        break
+                    except ValueError:
+                        continue
+            if not _valid_row:
+                raise ValueError("Downloaded IMDb ratings file contained no usable rating rows.")
+
+            tmp.write_bytes(tsv_data)
+            tmp.replace(target)
+
+            new_status = _imdb_download_state()
+            return jsonify({
+                "ok": True,
+                "message": f"IMDb ratings downloaded and extracted ({new_status.get('size_mb')} MB).",
+                "status": new_status,
+            })
+        except Exception as e:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            return jsonify({"ok": False, "message": str(e), "status": _imdb_download_state()}), 400
 
 @app.route("/api/cache/status")
 def api_cache_status():
@@ -11996,6 +12878,7 @@ def api_clear_cache():
     # run_reconcile all take it to set their active flag, so holding it across a
     # final re-check + the wipe stops one from starting mid-reset and writing into
     # the just-unlinked store (its engine subprocess would then hit a table-less DB).
+    global _store_reset_epoch
     with _run_lock:
         if _run_active or _summary_active:
             return jsonify({
@@ -12003,6 +12886,7 @@ def api_clear_cache():
                 "message": "A run started — try clearing the cache again in a moment.",
                 "status": _cache_clear_state(),
             }), 409
+        _store_reset_epoch += 1
         try:
             db.reset_store(p)
         except OSError as e:
@@ -12122,34 +13006,48 @@ def api_run():
     # under the cap), a Simulate or Cleanup would delete nothing, so report it instead
     # of spinning one up. debug_info (status refresh) is exempt.
     if effective_mode in ("debug_sim", "headroom"):
-        refresh_ok, refresh_msg, fresh_stats = run_summary_sync()
+        refresh_ok, refresh_msg, fresh_stats = run_summary_sync(defer_reconcile=True)
+        # B37: Re-read config after multi-minute run_summary_sync() so a DEBUG_MODE
+        # or config change saved mid-summary cannot be bypassed by stale cfg.
+        cfg = load_config()
+        _debug_now = bool(cfg.get("DEBUG_MODE"))
+        if effective_mode == "headroom" and _debug_now:
+            _maybe_launch_queued_reconcile()
+            return jsonify({"ok": False, "message": "Debug mode was turned on — use Debug Cleanup (no deletions)."}), 400
+        if not _has_monitored_dirs(cfg):
+            _maybe_launch_queued_reconcile()
+            return jsonify({"ok": False, "message": NO_MONITORED_DIRS_MESSAGE}), 400
         if refresh_ok:
             fresh_disk = cached_disk_stats(fresh_stats)
             if fresh_disk:
                 disk = fresh_disk
-                thresholds = _space_threshold_state(cfg, disk)
-                if effective_mode == "debug_sim" and not thresholds.get("ok_for_simulate"):
-                    return jsonify({
-                        "ok": False,
-                        "message": thresholds.get("simulate_tooltip") or "Fix Space Thresholds first.",
-                    }), 400
-                if _is_cleanup_mode(effective_mode) and not thresholds.get("ok_for_cleanup"):
-                    return jsonify({
-                        "ok": False,
-                        "message": thresholds.get("cleanup_tooltip") or "Fix Space Thresholds first.",
-                    }), 400
+            thresholds = _space_threshold_state(cfg, disk)
+            if effective_mode == "debug_sim" and not thresholds.get("ok_for_simulate"):
+                _maybe_launch_queued_reconcile()
+                return jsonify({
+                    "ok": False,
+                    "message": thresholds.get("simulate_tooltip") or "Fix Space Thresholds first.",
+                }), 400
+            if _is_cleanup_mode(effective_mode) and not thresholds.get("ok_for_cleanup"):
+                _maybe_launch_queued_reconcile()
+                return jsonify({
+                    "ok": False,
+                    "message": thresholds.get("cleanup_tooltip") or "Fix Space Thresholds first.",
+                }), 400
             # A Simulate is exempt from the satisfied skip in EVERY mode: its job
             # includes building/refreshing the standing marked & eligible queue,
             # which exists regardless of breach state. Only cleanups skip —
             # and "already satisfied" outranks "run Simulate first", matching
             # the dashboard's ghost reason for the same state.
             if effective_mode != "debug_sim" and not _deletion_limits_exceeded(cfg, disk, fresh_stats.get("library_gb")):
+                _maybe_launch_queued_reconcile()
                 return jsonify({
                     "ok": True,
                     "started": False,
                     "message": "Space limits are already satisfied.",
                 })
             if _is_cleanup_mode(effective_mode) and thresholds.get("simulate_required"):
+                _maybe_launch_queued_reconcile()
                 return jsonify({"ok": False, "message": thresholds.get("simulate_required_message")
                                                         or "Run Simulate first."}), 400
             # A manual Cleanup needs no daily-window pre-check: it prunes every breached
@@ -12192,11 +13090,9 @@ _progress_file_memo_lock = threading.Lock()
 _progress_file_memo = {"key": None, "data": {}}
 
 
-@app.route("/api/run/progress")
-def api_run_progress():
-    """Structured run progress for the dashboard panel (see engine.emit_progress).
-    Parsed once per file version ((path, mtime, size) memo): during a run every
-    write changes the key, and on an idle server the polls all hit the memo."""
+def _read_progress_state() -> dict:
+    """Read structured run progress (memoized by (path, mtime, size)), applying
+    the crash fallback if the process is no longer active."""
     p = progress_path()
     data = {}
     try:
@@ -12228,6 +13124,15 @@ def api_run_progress():
         # prints the message as the failure itself — in red, behind a ×. Keeping
         # it would name whatever the run was doing as the thing that went wrong.
         data["message"] = RUN_ENDED_UNEXPECTEDLY
+    return data
+
+
+@app.route("/api/run/progress")
+def api_run_progress():
+    """Structured run progress for the dashboard panel (see engine.emit_progress).
+    Parsed once per file version ((path, mtime, size) memo): during a run every
+    write changes the key, and on an idle server the polls all hit the memo."""
+    data = _read_progress_state()
     resp = jsonify(data)
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return resp
@@ -12257,7 +13162,7 @@ _LOG_SECTION_MAX_LINES = 30000
 
 def _log_section_indexes(lines: list) -> dict:
     """First matching line index for each section marker (or None)."""
-    idx = {k: None for k in _LOG_SECTION_RES}
+    idx = dict.fromkeys(_LOG_SECTION_RES)
     for i, line in enumerate(lines):
         for kind, rx in _LOG_SECTION_RES.items():
             if idx[kind] is None and rx.search(line):
@@ -12281,12 +13186,12 @@ def _log_sections_found(p: Path) -> dict:
         st = p.stat()
         key = (st.st_dev, st.st_ino)
     except OSError:
-        return {k: False for k in _LOG_SECTION_RES}
+        return dict.fromkeys(_LOG_SECTION_RES, False)
     with _log_scan_lock:
         s = _log_scan_state
         if s["key"] != key or st.st_size < s["pos"]:
             s.update({"key": key, "pos": 0,
-                      "found": {k: False for k in _LOG_SECTION_RES}, "partial": ""})
+                      "found": dict.fromkeys(_LOG_SECTION_RES, False), "partial": ""})
         if not all(s["found"].values()) and st.st_size > s["pos"]:
             with open(p, "rb") as f:
                 f.seek(s["pos"])
@@ -12383,7 +13288,7 @@ def _extract_log_section(lines: list, kind: str):
 
     # Each stage opens on its one-line "====== TITLE ======" banner; a section
     # runs from its banner to the next later-ordered section's banner.
-    starts = {k: idx.get(k) for k in ("scan", "eligible", "deletions", "summary")}
+    starts = {k: idx.get(k) for k in ("library", "scan", "eligible", "deletions", "summary")}
     start = starts[kind]
 
     if kind == "summary":
@@ -12400,7 +13305,7 @@ def _extract_log_section(lines: list, kind: str):
     return True, "".join(lines[start:end][:_LOG_SECTION_MAX_LINES])
 
 
-_SECTION_ORDER = {"scan": 0, "eligible": 1, "deletions": 2, "summary": 3}
+_SECTION_ORDER = {"library": 0, "scan": 1, "eligible": 2, "deletions": 3, "summary": 4}
 
 
 def _log_content_stamp(p: Path) -> str:
@@ -12530,7 +13435,18 @@ def api_logs_archived():
 def api_logs_archived_file(filename):
     d = logs_dir()
     try:
-        return send_from_directory(d, filename, as_attachment=False)
+        if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+            return jsonify({"error": "File not found"}), 404
+        candidate = d / filename
+        if candidate.suffix.lower() != ".log" or candidate.is_symlink() or not candidate.is_file():
+            return jsonify({"error": "File not found"}), 404
+        base_resolved = d.resolve(strict=True)
+        cand_resolved = candidate.resolve(strict=True)
+        cand_resolved.relative_to(base_resolved)
+        resp = send_from_directory(d, filename, as_attachment=False, mimetype="text/plain")
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
     except Exception:
         return jsonify({"error": "File not found"}), 404
 
@@ -12632,13 +13548,13 @@ def _deletion_limits_exceeded(cfg: dict, disk: dict | None, library_gb) -> bool:
     headroom_gb, ok = _coerce_float(cfg.get("HEADROOM_GB"))
     if not ok or headroom_gb is None:
         return True  # malformed headroom → don't skip
-    over_limit = used_gb >= (total_gb - headroom_gb)
+    over_limit = headroom_gb > 0 and used_gb > (total_gb - headroom_gb)
 
     redline_hit = False
     if cfg.get("REDLINE_GB") is not None:
         redline_gb, ok = _coerce_float(cfg.get("REDLINE_GB"))
-        if ok and redline_gb is not None:
-            redline_hit = free_gb <= redline_gb
+        if ok and redline_gb is not None and redline_gb > 0:
+            redline_hit = free_gb < redline_gb
 
     library_cap_hit = False
     cap_value = cfg.get("MAX_LIBRARY_GB")
@@ -12773,8 +13689,23 @@ def _scheduled_tick_body():
         # decided not to launch one.
         refresh_ok, refresh_msg, fresh_stats = run_summary_sync(defer_reconcile=True)
         try:
-            _tick_cleanup_branch(cfg, refresh_ok, refresh_msg, fresh_stats)
+            # B37: Re-read config after run_summary_sync so a mode pause or
+            # DEBUG_MODE flip saved mid-summary stops the scheduled cleanup.
+            cfg_now = load_config()
+            if (not _is_cleanup_mode(cfg_now.get("RUN_MODE"))
+                    or bool(cfg_now.get("DEBUG_MODE"))
+                    or _CONFIG_FILE_ISSUES
+                    or not _has_monitored_dirs(cfg_now)):
+                return
+            _tick_cleanup_branch(cfg_now, refresh_ok, refresh_msg, fresh_stats)
         finally:
+            global _summary_queued
+            with _run_lock:
+                _drain_summary = _summary_queued and not _run_active and not _summary_active
+                if _drain_summary:
+                    _summary_queued = False
+            if _drain_summary:
+                run_summary()
             _maybe_launch_queued_reconcile()
         return
 
@@ -12809,15 +13740,19 @@ def _tick_cleanup_branch(cfg: dict, refresh_ok: bool, refresh_msg: str,
         # copied in push the cap past the safety floor. Silently skipping every tick
         # left Automatic Cleanup armed with nothing running and no explanation: pause with the
         # reason, like every other forced pause. Re-arming takes the two-click confirm.
-        fresh_cfg = load_config()   # fresh: don't clobber a save that landed mid-summary
-        if _is_cleanup_mode(fresh_cfg.get("RUN_MODE")):
-            fresh_cfg["RUN_MODE"] = "paused"
-            fresh_cfg["_RUN_MODE_AUTOPAUSE_REASON"] = (threshold_state.get("cleanup_tooltip")
-                                                       or "Space Thresholds are no longer safe.")
-            if save_config(fresh_cfg):
-                _restart_schedule_clock()
-                print("Scheduled tick: Space Thresholds unsafe — Automatic Cleanup paused "
-                      f"({fresh_cfg['_RUN_MODE_AUTOPAUSE_REASON']})", flush=True)
+        reason = (threshold_state.get("cleanup_tooltip")
+                  or "Space Thresholds are no longer safe.")
+        paused_ok = False
+        with _config_io_lock:
+            fresh_cfg = load_config()   # fresh: don't clobber a save that landed mid-summary
+            if _is_cleanup_mode(fresh_cfg.get("RUN_MODE")):
+                fresh_cfg["RUN_MODE"] = "paused"
+                fresh_cfg["_RUN_MODE_AUTOPAUSE_REASON"] = reason
+                paused_ok = save_config(fresh_cfg)
+        if paused_ok:
+            _restart_schedule_clock()
+            print("Scheduled tick: Space Thresholds unsafe — Automatic Cleanup paused "
+                  f"({reason})", flush=True)
         return
     # Nothing to delete? Don't launch a Cleanup. The Summary precheck above already
     # refreshed both filesystem capacity and media library size.

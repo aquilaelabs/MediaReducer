@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- TV seasons now stop on a watch-history reset just like movies, and Plex protected collections match by item ID and normalized path so protected movies cannot slip into cleanup (ae71cfe)
+- Redline cleanups are no longer blocked by the Library Size Cap floor, Simulate and Manual Cleanup split deficits cleanly across movies and TV seasons, and TV cleanup reconciles season marks, handles flat Plex libraries and multi-version Jellyfin episodes, updates shared pool space after skipped deletions, and responds to Force Stop (ae71cfe)
+- Unreadable fresh IMDb files recover from a local .gz copy and concurrent downloads are locked; external IDs are URL-encoded and non-JSON errors no longer crash runs; Radarr health checks catch blank credentials and the daily window stamps after candidate collection; Tautulli/Jellyfin merging no longer drops or overcounts entries; and deleted files and schema resets are tracked cleanly across symlinks and restarts (ae71cfe)
+- Engine crashes now write tracebacks to the run log and logs/engine-stderr.log, a file lock prevents overlapping engine runs, container shutdown waits for in-process TV cleanup, Debug Cleanup preview matches real unmounted-branch handling, failed snapshot reconciles exit non-zero, SQLite rebuilds/reads are atomic, and failed notifications back off with a retry cap (ae71cfe)
+- Saving Configuration preserves scheduler safety auto-pauses, rejects stale saves from another tab, defers cache/inventory work until the save succeeds, and locks config reloads; unsaved Check for Errors probes no longer evict saved connection status or poison the wrong-library tripwire (ae71cfe)
+- Reset to first-time setup uses a confirmation modal instead of firing on a double-click and clears old run reports and cached state; invalid-config resets no longer crash on QUALITY_BIAS; startup-pause and default-URL Radarr toggles save and unlock cleanly; invalid numbers and legacy delays are handled safely; and accordion headers, lockout states, and the debug dialog support proper keyboard focus (ae71cfe)
+- Arriving on the Dashboard renders the last run's state, figures, progress bar, and formatted time immediately without a repaint flash; background polls no longer reset busy buttons, unlock Debug mode during Automatic Cleanup, or overwrite newer log/history views; Filtering & Scoring matches Python on Season 0 and unvoted IMDb entries; and library log jumps and cache debug downloads work cleanly (ae71cfe)
+- Desktop controls align at 34px with >=44px phone tap targets, cards/sub-panels use consistent 16px/12px radii, paths use the monospace token, and literal colors and light theme-color follow tokens; the CLI preserves numeric API keys and saves auto-detected connections with --json; and Docker Compose, .dockerignore, and HEALTHCHECK work cleanly without optional mounts or proxies (ae71cfe)
+
+### Security
+
+- Monitored library paths now reject '..' traversal segments, archived log downloads only serve regular .log files without following symlinks, and container startup permission fixes no longer follow symlinks (ae71cfe)
+- Service URLs now require http:// or https:// with bounded response reads, and notification URLs reject unsafe schemes and loopback/internal targets (ae71cfe)
+- Connection checks require POST with CSRF protection, Configuration saves enforce an allowlist and size limit, Filtering & Scoring and IMDb help escape untrusted fields and URLs, debug reports scrub encoded secrets, and the CLI sanitizes report filenames (ae71cfe)
+
 ## 0.9.0: 2026-12-01
 
 ### Added

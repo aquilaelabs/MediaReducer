@@ -21,7 +21,6 @@ import sys
 import urllib.error
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
-from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))

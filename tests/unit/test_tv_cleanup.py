@@ -294,13 +294,14 @@ check("...in the engine's parseable format, sizes included",
       all(parsed) and sorted(int(m.group("size_bytes")) for m in parsed) == [1000, 2000], log)
 check("...typed as TV with the season, so the history view never calls it a movie",
       all(m.group("media") == "tv" and m.group("season") == "1" for m in parsed), log)
-# The share was stamped from PRE-deletion numbers; after deleting, only the
-# still-pending share may remain or the engine subtracts the freed bytes twice.
+# The share was stamped from PRE-deletion numbers; after deleting the only
+# pending season (even when its on-disk bytes differ from metadata size), zero
+# delay-held seasons remain pending, so tv_share drops to 0 (B41).
 import db as _db  # noqa: E402
 with _db.connect(A.db_path()) as _conn:
     _share = _db.get_meta(_conn, "tv_share")
-check("the share is re-stamped minus the freed bytes after a deletion",
-      _share and int(_share["bytes"]) == 10 * GB - 3000, _share)
+check("the share is re-stamped to still-pending delay-held bytes only (0 after deletion)",
+      _share is not None and int(_share["bytes"]) == 0, _share)
 
 # ── A manual Cleanup skips the delay for seasons, as it does for movies ─────
 # The delay paces the AUTOMATIC schedule. run_script's own contract says so

@@ -28,10 +28,8 @@ Hermetic: a real temp tree, the media server's file list and Sonarr's API
 stubbed per case.
 """
 import json
-import os
 import shutil
 import sys
-import tempfile
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]

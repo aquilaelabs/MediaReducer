@@ -145,12 +145,12 @@ for fn, label, endpoint in (
     code, calls, _ = drive(fn, args(), BASE, replies=[""])
     check(f"...Enter alone does not {label}", not calls, calls)
     code, calls, _ = drive(fn, args(), BASE, replies=[EOFError])
-    check(f"...and neither does a closed stdin", not calls, calls)
+    check("...and neither does a closed stdin", not calls, calls)
     code, calls, _ = drive(fn, args(), BASE, replies=["y"])
     check(f"...while a yes goes through to {endpoint}",
           any(c[1].startswith(endpoint) for c in calls), calls)
     code, calls, prompts = drive(fn, args(yes=True), BASE)
-    check(f"...and --yes skips the question", not prompts and calls, (prompts, calls))
+    check("...and --yes skips the question", not prompts and calls, (prompts, calls))
 
 
 # ── A reply the server did not mark ok is a refusal ────────────────────────

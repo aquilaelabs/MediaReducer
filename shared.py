@@ -19,7 +19,13 @@ stays out: the deletion unit, the inventory source, the queue storage, and
 Redline (movie-only by design).
 """
 import datetime as _dt
+import math as _math
+import os as _os
+import posixpath as _posixpath
+import re as _re
 import time as _time
+import urllib.parse as _urlparse
+from pathlib import Path as _Path
 
 
 # ── Numeric config domains ───────────────────────────────────────────────────
@@ -293,6 +299,11 @@ def delete_on_str(marked_at, delay_days) -> str:
 
 # ── The deletion history ─────────────────────────────────────────────────────
 
+def _clean_log_field(val) -> str:
+    """Strip CR/LF and '|' so a single deleted.log entry stays one parseable line."""
+    return str(val or "").replace("\r", " ").replace("\n", " ").replace("|", "-")
+
+
 def deleted_log_line(title, path, size_bytes, *, score=None, plays=None,
                      last_played_text=None, media=None, season=None) -> str:
     """One deleted.log line — the format both writers append and one parser
@@ -304,22 +315,31 @@ def deleted_log_line(title, path, size_bytes, *, score=None, plays=None,
                      if size_bytes is not None and int(size_bytes) >= 0 else "")
     except (TypeError, ValueError):
         size_part = ""
-    why = ""
-    try:
-        if score is not None:
-            why += f" | score={round(float(score), 1)}"
-        if plays is not None:
-            why += f" | plays={int(plays)}"
-        if last_played_text is not None:
-            why += f" | last_played={last_played_text}"
-        if media:
-            why += f" | media={media}"
-            if season is not None:
-                why += f" | season={int(season)}"
-    except Exception:
-        pass
-    return (f"{_time.strftime('%Y-%m-%d %H:%M:%S')} | {title} | "
-            f"{path}{size_part}{why}\n")
+    parts = []
+    if score is not None:
+        try:
+            sv = float(score)
+            if _math.isfinite(sv):
+                parts.append(f"score={round(sv, 1)}")
+        except (TypeError, ValueError):
+            pass
+    if plays is not None:
+        try:
+            parts.append(f"plays={int(plays)}")
+        except (TypeError, ValueError):
+            pass
+    if last_played_text is not None:
+        parts.append(f"last_played={_clean_log_field(last_played_text)}")
+    if media:
+        parts.append(f"media={_clean_log_field(media)}")
+        if season is not None:
+            try:
+                parts.append(f"season={int(season)}")
+            except (TypeError, ValueError):
+                pass
+    why = (" | " + " | ".join(parts)) if parts else ""
+    return (f"{_time.strftime('%Y-%m-%d %H:%M:%S')} | {_clean_log_field(title)} | "
+            f"{_clean_log_field(path)}{size_part}{why}\n")
 
 
 # ── The wrong-library tripwire ───────────────────────────────────────────────
@@ -355,10 +375,23 @@ def imdb_rung(rating, votes, *, in_use, require_votes, cutoff):
     too (their ratings come row-by-row and a rating without votes is
     suspect); series ratings come from the dataset, which always carries
     votes, so absence of the rating alone is the gap."""
-    if in_use and (rating is None or (require_votes and not votes)):
+    r_val = None
+    if rating is not None and not isinstance(rating, bool):
+        try:
+            cand = float(rating)
+            if _math.isfinite(cand):
+                r_val = cand
+        except (TypeError, ValueError):
+            r_val = None
+    if in_use and (r_val is None or (require_votes and not votes)):
         return "no_imdb_data"
-    if cutoff is not None and rating is not None and float(rating) > float(cutoff):
-        return "high_rated"
+    if cutoff is not None and r_val is not None:
+        try:
+            c_val = float(cutoff)
+            if _math.isfinite(c_val) and r_val > c_val:
+                return "high_rated"
+        except (TypeError, ValueError):
+            pass
     return None
 
 
@@ -445,3 +478,140 @@ def split_pool(season_entries, movie_entries, deficit_bytes, near_tie):
             takes.append({"key": key, "size_bytes": size})
         covered += size
     return tv_share, takes
+
+
+# ── Safe HTTP URL & bounded body reader (B43) ────────────────────────────────
+_MAX_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024  # 32 MiB ceiling for JSON API responses
+
+
+def require_http_url(url) -> str:
+    """Validate that `url` uses an explicit http:// or https:// scheme with a
+    host. Prevents urllib.request.urlopen from opening file:// or other local
+    schemes when a service URL is hand-edited or posted via /api/config/check."""
+    raw = str(url or "").strip()
+    parsed = _urlparse.urlsplit(raw)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"Unsupported URL (must be http:// or https:// with a host): {parsed.scheme or 'no scheme'}"
+        )
+    return raw
+
+
+def read_bounded(resp, max_bytes: int = _MAX_HTTP_RESPONSE_BYTES) -> bytes:
+    """Read an HTTP response body up to `max_bytes`, raising ValueError if the
+    server streams beyond the limit (prevents OOM from runaway responses)."""
+    data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"HTTP response exceeded {max_bytes} byte safety limit")
+    return data
+
+
+# ── Shared environment, API shape, and path helpers ──────────────────────────
+# Used identically by app.py and engine.py so path containment, appdata
+# discovery, and .env loading cannot drift between the web process and engine.
+
+
+def load_dotenv(default_dir) -> None:
+    """Load a .env file (next to the caller, or MEDIAREDUCER_ENV_FILE) for
+    bare-metal runs; a real env var always wins."""
+    env_path = _Path(_os.environ.get("MEDIAREDUCER_ENV_FILE") or (_Path(default_dir) / ".env"))
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key and key not in _os.environ:
+            _os.environ[key] = value.strip().strip('"').strip("'")
+
+
+def as_list(value) -> list:
+    """Normalize API fields that may be a single dict, a list, or blank."""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        return [value]
+    return []
+
+
+def normalize_library_path(value, root_path) -> str | None:
+    """Return a normalized path strictly under `root_path`, or None if blank or
+    if '..' segments escape the library root."""
+    root = _posixpath.normpath(str(root_path).replace("\\", "/"))
+    root_name = root.rsplit("/", 1)[-1] or "library"
+    raw = str(value or "").strip().replace("\\", "/")
+    if not raw:
+        return None
+    if raw in ("/", root, root_name):
+        return root
+    if raw.startswith(root + "/"):
+        candidate = _posixpath.normpath(raw)
+    elif raw.startswith(root_name + "/"):
+        candidate = _posixpath.normpath(f"{root}/{raw[len(root_name) + 1:]}")
+    elif raw.startswith("/"):
+        # Unknown absolute path outside the library root: normalize first so
+        # trailing '..' segments cannot smuggle a traversal, then keep only
+        # the leaf folder name under root.
+        norm_foreign = _posixpath.normpath(raw)
+        if norm_foreign in ("/", ".", ".."):
+            return None
+        leaf = norm_foreign.rsplit("/", 1)[-1]
+        if not leaf or leaf in (".", ".."):
+            return None
+        candidate = _posixpath.normpath(f"{root}/{leaf}")
+    else:
+        candidate = _posixpath.normpath(f"{root}/{raw.lstrip('/')}")
+    if candidate == root:
+        return root
+    if not candidate.startswith(root + "/"):
+        return None
+    return candidate
+
+
+def norm_service_path(value) -> str:
+    """Normalize a media-server or *arr path for cross-container prefix checks."""
+    raw = str(value or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    raw = _re.sub(r"/+", "/", raw)
+    return raw.rstrip("/").lower() if len(raw) > 1 else raw.lower()
+
+
+def path_under_or_same(path, root) -> bool:
+    p = norm_service_path(path)
+    r = norm_service_path(root)
+    return bool(p and r and (p == r or p.startswith(r.rstrip("/") + "/")))
+
+
+def find_appdata_file(base, *names: str) -> _Path | None:
+    """Locate one of `names` inside a mounted appdata directory, or None.
+
+    Checks the mount root and `config/` first, then performs a shallow bounded
+    walk (depth < 4) so Unraid parent mounts work without scanning media trees.
+    """
+    base = _Path(base)
+    for d in (base, base / "config"):
+        for name in names:
+            p = d / name
+            try:
+                if p.exists():
+                    return p
+            except OSError:
+                pass
+    try:
+        if base.exists():
+            for root, dirs, files in _os.walk(base):
+                rel = _Path(root).relative_to(base)
+                if len(rel.parts) >= 4:
+                    dirs[:] = []
+                    continue
+                for name in names:
+                    if name in files:
+                        return _Path(root) / name
+    except OSError:
+        pass
+    return None

@@ -20,8 +20,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-MODULES = ["app.py", "engine.py", "notify.py", "db.py", "cli.py",
-           "run_issues.py", "scoring_constants.py", "entrypoint.py"]
+MODULES = sorted(p.name for p in ROOT.glob("*.py"))
 
 try:
     import pyflakes  # noqa: F401
@@ -34,17 +33,22 @@ proc = subprocess.run(
     [sys.executable, "-m", "pyflakes", *MODULES],
     cwd=ROOT, capture_output=True, text=True,
 )
-# pyflakes reports one finding per line; only undefined names are fatal here.
+# pyflakes reports one finding per line; only undefined names are fatal here,
+# plus any syntax error or pyflakes crash (reported on stderr or non-0/1 exit).
 # "undefined name" also covers the __all__ variant, which is equally a typo.
 bad = [ln for ln in proc.stdout.splitlines() if "undefined name" in ln]
+stderr_lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+tool_failed = proc.returncode not in (0, 1) or bool(stderr_lines)
 
-ok = not bad
+ok = not bad and not tool_failed
 print(("PASS " if ok else "FAIL ")
       + f"no shipped module references an undefined name ({len(MODULES)} files)")
 for ln in bad:
     print("   " + ln)
+for ln in stderr_lines:
+    print("   stderr: " + ln)
 if proc.returncode not in (0, 1):
-    print("   (pyflakes itself failed: " + (proc.stderr.strip()[:200] or "?") + ")")
+    print(f"   (pyflakes exited with code {proc.returncode})")
 
 print("RESULT:", "PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

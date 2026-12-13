@@ -7,7 +7,7 @@
 .page-shell>.card:last-child{margin-bottom:0}
 
 
-.card{background:var(--surface-1);border:1px solid var(--border);border-radius:12px;padding:1.25rem;margin-bottom:1rem}
+.card{background:var(--surface-1);border:1px solid var(--border);border-radius:16px;padding:1.25rem;margin-bottom:1rem}
 /* Run-lock ghosting — the same treatment the Configuration page gives its
    locked sections: dim the content, keep the inline notice fully readable.
    Section bodies only, so the headers stay legible and still open: a run
@@ -197,7 +197,8 @@ tr.prune td:first-child{box-shadow:inset 3px 0 0 var(--border-danger)}
    like the Revert/Save buttons) everywhere; the mobile .ttop .btn{width:100%;
    min-height:40px} stretch below must not reach it. */
 .ttopsub-left{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
-.ttop .ttopsub .pr-debug-btn{width:auto;min-height:32px;flex:0 0 auto}
+.ttop .ttopsub .pr-debug-btn{width:auto;min-height:34px;flex:0 0 auto}
+@media (pointer:coarse),(max-width:520px){.ttop .ttopsub .pr-debug-btn{min-height:44px}}
 
 /* Single movie explorer: organized as inputs -> score breakdown */
 .explainer{font-size: var(--fs-sm);color:var(--text-secondary);line-height:1.45;margin:-.25rem 0 1rem;max-width:760px}
@@ -226,7 +227,7 @@ tr.prune td:first-child{box-shadow:inset 3px 0 0 var(--border-danger)}
 .pielegend .scoreformula{margin:0 0 .35rem 20px}
 .sw-blank{background:var(--bubble-field-bg);border:1px solid var(--border)}
 .finalscoreblock{margin-top:auto}
-.scoreblock{background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:.85rem}
+.scoreblock{background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:.85rem}
 .scorehead{display:flex;justify-content:space-between;gap:12px;align-items:baseline;margin-bottom:.5rem;font-size: var(--fs-sm);color:var(--text-secondary)}
 .scorehead strong{color:var(--text-primary);font-size: var(--fs-md);font-variant-numeric:tabular-nums}
 .scorelabel{font-weight:700;color:var(--text-primary)}
@@ -251,7 +252,7 @@ tr.prune td:first-child{box-shadow:inset 3px 0 0 var(--border-danger)}
   .breakstack{gap:.7rem}
   .scoreblock{padding:.75rem}
 
-  .card{padding:1rem;border-radius:14px;margin-bottom:12px}
+  .card{padding:1rem;margin-bottom:12px}
   input[type=range]{min-height:34px;margin:0 0 10px}
   .scorewrap{align-items:flex-start;gap:10px;flex-wrap:wrap}
   .snum{font-size:2.375rem}
@@ -278,6 +279,7 @@ tr.prune td:first-child{box-shadow:inset 3px 0 0 var(--border-danger)}
 @media (max-width:520px){
   .card{padding:.85rem}
   .slbl{font-size: var(--fs-2xs);margin-bottom:.65rem}
+  .ttop .btn,#over-gb{min-height:44px}
   #over-gb{font-size:1rem}
   .tbl-msg{font-size:var(--fs-xs)}
   .ttoprow{grid-template-columns:minmax(0,1fr) auto}

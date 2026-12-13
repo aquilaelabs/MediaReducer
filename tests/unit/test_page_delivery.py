@@ -134,9 +134,9 @@ for path, name in (("/config", "Configuration"), ("/explorer", "Filtering & Scor
     pr = client.get(path, headers=GZIP)
     pbody = gzip.decompress(pr.get_data()) if pr.headers.get("Content-Encoding") == "gzip" else b""
     check(f"{name} is gzipped too", pr.headers.get("Content-Encoding") == "gzip")
-    check(f"...and decompresses to the real page",
+    check("...and decompresses to the real page",
           pbody.startswith(b"<!doctype html>") and b"</html>" in pbody)
-    check(f"...at better than 2x", len(pbody) > 2 * len(pr.get_data()))
+    check("...at better than 2x", len(pbody) > 2 * len(pr.get_data()))
 
 plain = client.get("/")
 check("a client that didn't ask for gzip gets the page uncompressed",

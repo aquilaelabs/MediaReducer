@@ -422,6 +422,7 @@ let expRunActive={{ 'true' if run_active|default(false) else 'false' }};
 const expJfConnected={{ 'true' if jellyfin_connected|default(false) else 'false' }};
 // The saved config the page opens on, applied to the form by explorer.js.
 const expBootConfig = {{ config | tojson }};
+let expConfigRevision = {{ (config_revision or '') | tojson }};
 </script>
 
 {% endblock %}

@@ -11,7 +11,16 @@ no run may free or mark far past its own stated target, and no page or
 endpoint may 5xx afterwards. Each scenario also states what it
 EXPECTS to happen, so "did not crash" is not mistaken for "did the right thing".
 """
-import json, os, re, shutil, signal, subprocess, sys, time, urllib.request, urllib.error
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -231,15 +240,13 @@ def check_run(name, phase, cfg, spec, before, after, base):
     _dc = re.search(r"Deleted: (\d+)", run_log)
     if _sf and mv:
         claimed, real = float(_sf.group(1)) * 1e9, sum(mv.values())
-        # Rounded to 2 dp in the log, and seasons are counted in it too.
-        if abs(claimed - real) > 0.02e9 and not any(
-                "/Season " in p for p in removed):
+        # Rounded to 2 dp in the log; engine's Space freed line covers movies only.
+        if abs(claimed - real) > 0.02e9:
             bad(name, phase, "the run misreported how much it freed",
                 f"said {claimed / 1e9:.2f} GB, actually {real / 1e9:.2f} GB")
-    if _dc and not any("/Season " in p for p in removed):
-        if int(_dc.group(1)) != len(mv):
-            bad(name, phase, "the run misreported how many files it deleted",
-                f"said {_dc.group(1)}, actually {len(mv)}")
+    if _dc and mv and int(_dc.group(1)) != len(mv):
+        bad(name, phase, "the run misreported how many files it deleted",
+            f"said {_dc.group(1)}, actually {len(mv)}")
 
     dl = base / "config" / "deleted.log"
     logged = dl.read_text(errors="replace") if dl.exists() else ""
@@ -349,9 +356,11 @@ def run_scenario(name, spec, expect):
                 env2["MEDIAREDUCER_MANUAL"] = "1"
             else:
                 env2.pop("MEDIAREDUCER_MANUAL", None)
-            subprocess.run([sys.executable, "-u", str(REPO / "engine.py")],
-                           env=env2, cwd=str(REPO), stdout=applog,
-                           stderr=subprocess.STDOUT, timeout=300)
+            proc = subprocess.run([sys.executable, "-u", str(REPO / "engine.py")],
+                                  env=env2, cwd=str(REPO), stdout=applog,
+                                  stderr=subprocess.STDOUT, timeout=300)
+            if proc.returncode != 0:
+                bad(name, _phase, f"engine.py exited with code {proc.returncode}")
             after = snapshot(lib)
             _rm = check_run(name, _phase, cfg, spec, before, after, base)
             gone["movies"] += sum(1 for q in _rm if "/Season " not in q)
@@ -389,9 +398,11 @@ def run_scenario(name, spec, expect):
                     _c.execute("UPDATE queue SET marked_at = marked_at - ?",
                                (float(cfg.get("DELETE_DELAY_DAYS", 1) + 2) * 86400,))
                     _c.execute("DELETE FROM meta WHERE key='last_cleanup_date'")
-                subprocess.run([sys.executable, "-u", str(REPO / "engine.py")],
-                               env=env2, cwd=str(REPO), stdout=applog,
-                               stderr=subprocess.STDOUT, timeout=300)
+                proc2 = subprocess.run([sys.executable, "-u", str(REPO / "engine.py")],
+                                       env=env2, cwd=str(REPO), stdout=applog,
+                                       stderr=subprocess.STDOUT, timeout=300)
+                if proc2.returncode != 0:
+                    bad(name, "marks-due", f"engine.py exited with code {proc2.returncode}")
                 after = snapshot(lib)
                 _rm = check_run(name, "marks-due", cfg, spec, before, after, base)
                 gone["movies"] += sum(1 for q in _rm if "/Season " not in q)
@@ -419,9 +430,13 @@ def run_scenario(name, spec, expect):
                 if not BUSY_RE.search(msg):
                     break
                 time.sleep(1.5)
-            if s == 400:
-                REFUSED.append((name, phase, (d.get("message") or "")[:70])); continue
-            if s not in (200, 202, 409):
+            if s in (400, 409):
+                if expect.get("refused"):
+                    REFUSED.append((name, phase, (d.get("message") or "")[:70]))
+                else:
+                    bad(name, phase, f"unexpected refusal ({s}): {(d.get('message') or d)}")
+                continue
+            if s not in (200, 202):
                 bad(name, phase, f"run POST returned {s}", d); continue
             # 200 does NOT mean a run began: the app answers 200 with
             # started:false for a no-op ("Space limits are already satisfied").
@@ -439,15 +454,17 @@ def run_scenario(name, spec, expect):
             gone_paths.extend(rm)
             before = after
 
-        for path in ("/api/status", "/api/config", "/api/queue", "/api/history",
-                     "/api/library/table", "/api/logs/last", "/api/logs/deleted",
-                     "/api/storage", "/api/scoring"):
+        for path in ("/api/status", "/api/config", "/api/library-snapshot",
+                     "/api/logs/last", "/api/logs/deleted",
+                     "/api/cache/status", "/api/imdb/status"):
             s, d = http("GET", path, timeout=60)
-            if s >= 500: bad(name, "probe", f"{path} -> {s}", d)
+            if s != 200:
+                bad(name, "probe", f"{path} -> {s}", d)
         for page in ("/", "/config", "/explorer"):
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{APP_PORT}{page}", timeout=60) as r:
-                    if r.status >= 500: bad(name, "probe", f"{page} -> {r.status}")
+                    if r.status != 200:
+                        bad(name, "probe", f"{page} -> {r.status}")
             except Exception as e:
                 bad(name, "probe", f"{page} raised {e}")
 

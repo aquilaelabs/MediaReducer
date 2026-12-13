@@ -25,9 +25,7 @@ cannot enter, so the wait times out on a bound and the test still finishes.
     either one re-opens a dialog the user already dismissed.
 """
 import json
-import os
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path

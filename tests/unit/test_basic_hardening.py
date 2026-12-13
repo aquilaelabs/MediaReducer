@@ -5,7 +5,10 @@ login, and the README says so. It is about the two things that stay true on a
 LAN: other people and other containers share the host, and a browser will do
 what a web page tells it to.
 """
-import os, stat, sys, pathlib
+import os
+import stat
+import sys
+import pathlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 import _tmpout                                     # noqa: E402

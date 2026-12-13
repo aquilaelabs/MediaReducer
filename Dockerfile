@@ -43,7 +43,7 @@ EXPOSE 7474
 # the normal way to move this, but someone who sets MEDIAREDUCER_PORT inside the
 # container would otherwise get a container that works and reports unhealthy.
 HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \
-  CMD ["python3", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/api/status' % (os.environ.get('MEDIAREDUCER_PORT') or '7474').strip(), timeout=8)"]
+  CMD ["python3", "-c", "import os, urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:%s/api/status' % (os.environ.get('MEDIAREDUCER_PORT') or '7474').strip(), timeout=8)"]
 
 # Optional PUID/PGID user mapping (see entrypoint.py); root without them.
 ENTRYPOINT ["python3", "entrypoint.py"]

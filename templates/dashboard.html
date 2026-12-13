@@ -107,7 +107,7 @@
            the two sit side by side on desktop (row 2 of the metric cards). #}
         <div class="dashboard-library-line" id="target-row-cap">
           <span class="dashboard-mini-value">
-            {% if max_library_gb %}<span>{{ max_library_gb|commafy(0) }}</span> <span class="unit">GB</span>{% else %}Off{% endif %}
+            {% if not thresholds_configured %}Off{% elif max_library_gb %}<span>{{ max_library_gb|commafy(0) }}</span> <span class="unit">GB</span>{% else %}Off{% endif %}
           </span>
           <span class="dashboard-mini-label">Library cap</span>
         </div>
@@ -136,7 +136,8 @@
           </a>
         </div>
         <div class="dashboard-last-run metric-main">
-          <span class="value" id="last-run-value" data-last-run-ts="{{ last_run_ts or '' }}">{{ last_run or '—' }}</span>
+          {% set _lr = last_run or '—' %}
+          <span class="value" id="last-run-value" data-last-run-ts="{{ last_run_ts or '' }}">{% if ':' in _lr %}{% set _lrp = _lr.split(':', 1) %}{{ _lrp[0] }}<span class="last-run-colon">:</span>{{ _lrp[1] }}{% else %}{{ _lr }}{% endif %}</span>
           <div class="sub" id="next-run-sub">{% if not thresholds_configured or run_mode == 'off' %}Scheduler paused{% elif run_mode == 'paused' %}Monitor Only — next check…{% else %}Next run: calculating…{% endif %}</div>
         </div>
         <div class="dashboard-history-row metric-bottom">
@@ -215,38 +216,36 @@
   </div>
   <div class="run-progress">
     <div class="rp-head">
-      <span class="pr-pill pr-pill--state rp-pill is-neutral" id="rp-pill" onclick="jumpToLogSection('errors')">Idle</span>
-      <span class="rp-trigger" id="rp-trigger"></span>
-      <span class="rp-msg" id="rp-msg">{% if cleanup_state.space_satisfied %}No runs yet — space limits are satisfied.{% elif cleanup_state.simulate_disabled %}No runs yet — finish setup in Configuration, then start with Simulate.{% else %}No runs yet — start with Simulate to preview a cleanup.{% endif %}</span>
+      <span class="pr-pill pr-pill--state rp-pill {{ rp.pill_tone }}" id="rp-pill" onclick="jumpToLogSection('errors')">{{ rp.pill_label }}</span>
+      <span class="rp-trigger" id="rp-trigger">{{ rp.trigger_text }}</span>
+      <span class="rp-msg" id="rp-msg">{{ rp.msg }}</span>
     </div>
     <div class="rp-steps" id="rp-steps">
       {# Each step names the log stage it maps to, so a red x can be reported
          as a stage name and found verbatim in the log. The engine writes those
          same words as ====== banners, from the same call that moves the step —
          see log_stage() in engine.py. #}
-      <div class="rp-step" data-step="checking" title="Log stage: CHECKING — connections, paths, disk and thresholds."><span class="rp-dot">1</span><span class="rp-dot-label">Checking</span></div>
-      <div class="rp-step" data-step="library" title="Log stage: READING LIBRARY — each server's catalog, then matching every entry to its file (the slow part)."><span class="rp-dot">2</span><span class="rp-dot-label">Reading library</span></div>
-      <div class="rp-step" data-step="scanning" title="Log stages: SCORING and ELIGIBLE CANDIDATES — metadata, retention scores and the deletion order."><span class="rp-dot">3</span><span class="rp-dot-label">Scoring</span></div>
-      <div class="rp-step" data-step="cleanup" title="Log stage: SIMULATION or DELETIONS"><span class="rp-dot">4</span><span class="rp-dot-label" id="rp-step-cleanup-label">Cleanup</span></div>
-      <div class="rp-step" data-step="done" title="Log stage: the run SUMMARY"><span class="rp-dot">5</span><span class="rp-dot-label">Done</span></div>
+      {% for st in rp.steps %}
+      <div class="rp-step{{ ' ' + st.classes if st.classes else '' }}" data-step="{{ st.step }}" title="{{ st.title }}"><span class="rp-dot">{{ st.dot }}</span><span class="rp-dot-label"{% if st.is_cleanup %} id="rp-step-cleanup-label"{% endif %}>{{ st.label }}</span></div>
+      {% endfor %}
     </div>
     <div class="rp-barrow">
-      <span class="rp-bar-label" id="rp-bar-label">Ready</span>
-      <span class="rp-bar-pct" id="rp-bar-pct"></span>
+      <span class="rp-bar-label" id="rp-bar-label">{{ rp.bar_label }}</span>
+      <span class="rp-bar-pct" id="rp-bar-pct">{{ rp.bar_pct }}</span>
     </div>
-    <div class="rp-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="rp-bar-label"><div class="rp-bar" id="rp-bar"></div></div>
-    <div class="rp-current" id="rp-current"></div>
+    <div class="rp-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ rp.pct }}" aria-labelledby="rp-bar-label"><div class="rp-bar{{ ' ' + rp.bar_classes if rp.bar_classes else '' }}" id="rp-bar" style="width:{{ rp.pct }}%"{% if rp.stage_key %} data-stage="{{ rp.stage_key }}"{% endif %}></div></div>
+    <div class="rp-current" id="rp-current">{{ rp.current }}</div>
     <div class="rp-stats">
-      <div class="rp-stat" id="rp-jump-scan" onclick="jumpToLogSection('scan')"><div class="rp-stat-label">Scanned</div><div class="rp-stat-val" id="rp-stat-scanned">0</div></div>
-      <div class="rp-stat" id="rp-jump-eligible" onclick="jumpToLogSection('eligible')"><div class="rp-stat-label">Eligible</div><div class="rp-stat-val" id="rp-stat-eligible">0</div></div>
-      <div class="rp-stat" id="rp-jump-deletions" onclick="jumpToLogSection('deletions')"><div class="rp-stat-label" id="rp-stat-deleted-label">Deleted</div><div class="rp-stat-val" id="rp-stat-deleted">0</div></div>
-      <div class="rp-stat" id="rp-jump-summary" onclick="jumpToLogSection('summary')"><div class="rp-stat-label" id="rp-stat-freed-label">Freed</div><div class="rp-stat-val" id="rp-stat-freed">0 GB</div></div>
+      <div class="rp-stat" id="rp-jump-scan" onclick="jumpToLogSection('scan')"><div class="rp-stat-label">Scanned</div><div class="rp-stat-val" id="rp-stat-scanned">{{ rp.scanned_text }}</div></div>
+      <div class="rp-stat" id="rp-jump-eligible" onclick="jumpToLogSection('eligible')"><div class="rp-stat-label">Eligible</div><div class="rp-stat-val" id="rp-stat-eligible">{{ rp.eligible_text }}</div></div>
+      <div class="rp-stat" id="rp-jump-deletions" onclick="jumpToLogSection('deletions')"><div class="rp-stat-label" id="rp-stat-deleted-label">{{ rp.deleted_label }}</div><div class="rp-stat-val" id="rp-stat-deleted">{{ rp.deleted_text }}</div></div>
+      <div class="rp-stat" id="rp-jump-summary" onclick="jumpToLogSection('summary')"><div class="rp-stat-label" id="rp-stat-freed-label">{{ rp.freed_label }}</div><div class="rp-stat-val" id="rp-stat-freed">{{ rp.freed_text }}</div></div>
     </div>
     <!-- What went wrong, by category — built from the same run_issues table the
          log block and the notification use, so the three can't drift into
          different wording. Nothing else lives here: the run's own figures are
          already in the stat boxes above and the Marked & Eligible window. -->
-    <ul class="rp-issues" id="rp-issues" hidden></ul>
+    <ul class="rp-issues" id="rp-issues"{% if not rp.issues %} hidden{% endif %}>{% for iss in rp.issues %}<li class="{{ iss.cls }}"><span class="rp-issue-mark">{{ iss.mark }}</span><div class="rp-issue-body"><div class="rp-issue-line">{{ iss.line }}</div>{% if iss.note %}<div class="rp-issue-note">{{ iss.note }}</div>{% endif %}</div></li>{% endfor %}</ul>
   </div>
   <div style="padding:0 16px 12px;">
     <button type="button" class="rp-log-toggle" id="btn-log-toggle" onclick="openLogWindow()" aria-haspopup="dialog">
@@ -411,9 +410,10 @@ let _markedEvent = {
   bytes: {{ delete_forecast.event_bytes|tojson }},
 };
 let _redlineOnly = {{ 'true' if redline_only else 'false' }};   // refreshed each status poll
-// The storage bar's first paint, before the first status poll lands.
+// The storage bar's and run panel's first paint, before the first status poll lands.
 const _bootDisk = {{ disk|tojson }};
 const _bootLibraryGb = {{ library_gb|tojson }};
+const _bootProgress = {{ initial_progress|tojson }};
 </script>
 <script defer src="{{ asset_url('js/dashboard.js') }}"></script>
 {% endblock %}

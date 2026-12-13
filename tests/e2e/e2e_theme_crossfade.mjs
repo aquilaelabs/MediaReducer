@@ -177,7 +177,13 @@ const gAfter = await geom();
 check('the flip moves no layout', JSON.stringify(gBefore) === JSON.stringify(gAfter), [gBefore, gAfter]);
 
 // Negative control: the legacy path must STILL seam, or the probe above proves
-// nothing about the fix.
+// nothing about the fix. Wait until the prior prToggleTheme()'s view transition
+// has finished removing `pr-theme-swap` (on a loaded node that can take >700ms,
+// leaving transitions suppressed and causing a false seamed===0 flake — B6).
+await p.waitForFunction(
+  () => !document.documentElement.classList.contains('pr-theme-swap'),
+  { timeout: 5000 }
+);
 const legacy = await flip(true);
 check('the legacy element-by-element flip still seams (the probe can see it)',
       legacy.seamed > 0, legacy);

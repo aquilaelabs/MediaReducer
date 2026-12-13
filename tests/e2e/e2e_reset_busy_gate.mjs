@@ -30,15 +30,14 @@ const check = (name, cond, extra = '') => {
   ok = ok && cond;
 };
 
-await p.goto(BASE + '/config', { waitUntil: 'domcontentloaded', timeout: 45000 });
+await p.goto(BASE + '/config', { waitUntil: 'load', timeout: 45000 });
 await p.waitForFunction(() => typeof window.prOnStatusPoll === 'function', { timeout: 20000 });
 await p.waitForSelector('#btn-reset-all', { state: 'attached', timeout: 20000 });
 // A fresh install opens the welcome dialog over everything.
-for (let i = 0; i < 20; i++) {
-  if (!await p.evaluate(() => !!document.querySelector('.modal.show'))) break;
-  await p.keyboard.press('Escape');
-  await p.waitForTimeout(200);
-}
+await p.waitForTimeout(300);
+await p.evaluate(() => document.querySelectorAll('.modal.show')
+  .forEach(m => window.bootstrap && bootstrap.Modal.getInstance(m)?.hide()));
+await p.waitForFunction(() => !document.querySelector('.modal.show'), { timeout: 5000 });
 // It lives in a collapsed accordion section. Open that section directly rather
 // than driving the disclosure, which is not what this test is about.
 await p.evaluate(() => {
@@ -110,25 +109,27 @@ check('a run leaves the run lock in charge — the gate does not re-enable it',
 check('...and does not claim a storage refresh is the reason',
       !/storage refresh/i.test(s.title), s);
 
-// ── Arming, then a refresh ─────────────────────────────────────────────────
+// ── Confirm modal (B17) & storage refresh starting while modal is open ─────
 await poll({ summary_active: false, run_active: false });
+await p.evaluate(() => {
+  window.__mrConfirmShown = false;
+  document.getElementById('pr-confirm-modal')
+    ?.addEventListener('shown.bs.modal', () => { window.__mrConfirmShown = true; }, { once: true });
+});
 await p.click('#btn-reset-all');
-s = await state();
-check('one click arms the confirm', s.armed === true, s);
-check('...and the button asks', /are you sure/i.test(s.label), s);
+await p.waitForFunction(() => window.__mrConfirmShown === true, { timeout: 5000 });
+const modalOpen = await p.evaluate(() => !!document.querySelector('#pr-confirm-modal.show'));
+check('one click opens the confirmation modal (double-click cannot immediately reset)', modalOpen, { modalOpen });
+await p.keyboard.press('Escape');
+await p.waitForFunction(() => !document.querySelector('#pr-confirm-modal.show'), { timeout: 5000 });
 
 await poll({ summary_active: true, run_active: false });
 s = await state();
-check('a refresh starting mid-confirm disarms it', s.armed === false, s);
-check('...restoring the original label rather than a dead "Are you sure?"',
-      /reset to first-time setup/i.test(s.label), s);
-check('...and the button is ghosted', s.disabled, s);
+check('a refresh starting ghosts the reset button', s.disabled, s);
 
-// The disarm has to be real: a second click must ask again rather than reset.
 await poll({ summary_active: false, run_active: false });
 s = await state();
-check('after it clears, the button is live and unarmed',
-      !s.disabled && s.armed === false, s);
+check('after it clears, the button is live again', !s.disabled, s);
 
 // ── A poll landing mid-reset must not re-enable the button ─────────────────
 // Between the confirm click and the redirect the button is disabled and morphed

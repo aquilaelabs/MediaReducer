@@ -127,6 +127,12 @@ function prSetTheme(theme, opts) {
     root.setAttribute('data-theme', t);
     root.setAttribute('data-bs-theme', t);
     void root.offsetWidth;
+    const pageBg = getComputedStyle(root).getPropertyValue('--page-bg').trim();
+    if (pageBg) {
+      document.querySelectorAll('meta[name="theme-color"]').forEach((m) => {
+        m.setAttribute('content', pageBg);
+      });
+    }
   };
   // Two frames: the first is the one the new palette paints in, so the class
   // can only come off after it. requestAnimationFrame may not run in a
@@ -245,7 +251,7 @@ function _prDebugBox() {
     overlay.id = 'pr-debug-overlay';
     overlay.className = 'pr-debug-overlay';
     overlay.innerHTML =
-      '<div class="pr-debug-box" role="dialog" aria-modal="true" aria-label="Debug output" tabindex="-1">' +
+      '<div class="pr-debug-box" role="dialog" aria-modal="true" aria-labelledby="pr-debug-title" tabindex="-1">' +
         '<div class="pr-debug-head">' +
           '<span class="pr-debug-title" id="pr-debug-title"></span>' +
           '<button type="button" class="btn btn-sm btn-outline-secondary" id="pr-debug-copy" onclick="prCopyDebugBox(this)">Copy</button>' +
@@ -257,7 +263,36 @@ function _prDebugBox() {
     overlay.addEventListener('click', (ev) => { if (ev.target === overlay) prHideDebugBox(); });
     document.body.appendChild(overlay);
     document.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape' && overlay.classList.contains('show')) prHideDebugBox();
+      if (!overlay.classList.contains('show')) return;
+      if (ev.key === 'Escape') {
+        prHideDebugBox();
+        return;
+      }
+      if (ev.key === 'Tab') {
+        const box = overlay.querySelector('.pr-debug-box');
+        if (!box) return;
+        const focusables = [...box.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )].filter(el => el.offsetParent !== null);
+        if (!focusables.length) {
+          ev.preventDefault();
+          box.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (ev.shiftKey) {
+          if (document.activeElement === first || !box.contains(document.activeElement) || document.activeElement === box) {
+            ev.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (document.activeElement === last || !box.contains(document.activeElement)) {
+            ev.preventDefault();
+            first.focus();
+          }
+        }
+      }
     });
   }
   return overlay;
@@ -696,7 +731,14 @@ async function showImdbHelpModal() {
     const urlEl = document.getElementById('imdb-help-url');
     if (tsvEl) tsvEl.textContent = path;
     if (gzEl) gzEl.textContent = path + '.gz';
-    if (urlEl && url) urlEl.href = url;
+    if (urlEl && url) {
+      try {
+        const parsed = new URL(url, window.location.href);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          urlEl.href = parsed.href;
+        }
+      } catch (_) { /* ignore malformed URL */ }
+    }
   } catch (_) { /* keep the sensible defaults already in the markup */ }
   const modalEl = document.getElementById('imdb-help-modal');
   if (modalEl && window.bootstrap) bootstrap.Modal.getOrCreateInstance(modalEl).show();

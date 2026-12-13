@@ -168,6 +168,8 @@ function _setLogViewUI() {
   if (btn) btn.hidden = !inSection;
 }
 
+let _logSectionSeq = 0;
+
 async function jumpToLogSection(kind) {
   if (kind === 'errors' && !_rpErrorsClickable) return;
   if (kind !== 'errors' && !_logBoxJumpable(kind)) return;   // still writing, or a 0-count box — inert
@@ -175,8 +177,10 @@ async function jumpToLogSection(kind) {
   const win = document.getElementById('log-window');
   const term = document.getElementById('log-term');
   if (!win || !term) return;
+  const seq = ++_logSectionSeq;
   try {
     const d = await _fetchJson(`/api/logs/section?kind=${kind}&${prTimeQuery()}&_=${Date.now()}`, { cache: 'no-store' }, 10000);
+    if (seq !== _logSectionSeq) return;  // superseded by a newer section or Full log click
     if (!d.found) return;
     if (win.hidden) openLogWindow({ load: false });
     _logViewMode = 'section';
@@ -190,6 +194,7 @@ async function jumpToLogSection(kind) {
 }
 
 function showFullLog() {
+  _logSectionSeq += 1;  // cancel any in-flight section fetch
   _logViewMode = 'tail';
   _logViewKind = null;
   _setLogViewUI();
@@ -419,8 +424,12 @@ function _rpTriggerLabel(t) {
   return String(t || '').split(' + ').map(x => map[x] || x).join(' + ');
 }
 
-function renderProgress(p) {
+let _rpHasRendered = false;
+
+function renderProgress(p, opts = {}) {
   if (!p || !p.status) return;
+  const instant = !!(opts && opts.instant) || !_rpHasRendered;
+  _rpHasRendered = true;
   const status = p.status;
   const phase = p.phase || 'checking';
   const mode = p.mode || '';
@@ -601,17 +610,27 @@ function renderProgress(p) {
     label = withErrors ? 'Done — with errors' : 'Done';
   }
   const bar = document.getElementById('rp-bar');
-  if (bar.dataset.stage !== stageKey) {
-    // New step: snap to empty instantly — animating the width backward would
-    // read as the run losing progress.
+  const shownPct = Math.max(0, Math.min(100, Math.round(pct)));
+  if (instant) {
+    // First paint / SSR hydration: land at the final width with no transition
+    // so arriving on the Dashboard never sweeps the bar 0 -> 100% (B8).
     bar.dataset.stage = stageKey;
     bar.style.transition = 'none';
-    bar.style.width = '0%';
+    bar.style.width = shownPct + '%';
     void bar.offsetWidth;
     bar.style.transition = '';
+  } else {
+    if (bar.dataset.stage !== stageKey) {
+      // New step: snap to empty instantly — animating the width backward would
+      // read as the run losing progress.
+      bar.dataset.stage = stageKey;
+      bar.style.transition = 'none';
+      bar.style.width = '0%';
+      void bar.offsetWidth;
+      bar.style.transition = '';
+    }
+    bar.style.width = shownPct + '%';
   }
-  const shownPct = Math.max(0, Math.min(100, Math.round(pct)));
-  bar.style.width = shownPct + '%';
   bar.classList.toggle('is-running', active && !terminal);
   bar.classList.toggle('is-done', terminal && success);
   // Keep the progressbar role's value in sync for screen readers.
@@ -688,16 +707,21 @@ async function refreshProgress() {
 // so switching TO the all-off state in another tab updates too.
 function _renderTargetRows(d) {
   _redlineOnly = !!d.redline_only;
-  if (!d.thresholds_configured) return;
-  const gb = (v) => `${prCommaNum(v, 0)} <span class="unit">GB</span>`;
   const headroomVal = document.querySelector('#target-row-headroom .value');
+  const redlineVal = document.querySelector('#target-row-redline .value');
+  const capVal = document.querySelector('#target-row-cap .dashboard-mini-value');
+  if (!d.thresholds_configured) {
+    if (headroomVal) headroomVal.textContent = 'Not set';
+    if (redlineVal) redlineVal.textContent = 'Not set';
+    if (capVal) capVal.textContent = 'Off';
+    return;
+  }
+  const gb = (v) => `${prCommaNum(v, 0)} <span class="unit">GB</span>`;
   if (headroomVal) {
     headroomVal.innerHTML = Number(d.headroom_gb) > 0 ? gb(d.headroom_gb)
       : (d.redline_only ? 'Redline only' : 'Off');
   }
-  const redlineVal = document.querySelector('#target-row-redline .value');
   if (redlineVal) redlineVal.innerHTML = Number(d.redline_gb) > 0 ? gb(d.redline_gb) : 'Off';
-  const capVal = document.querySelector('#target-row-cap .dashboard-mini-value');
   if (capVal) capVal.innerHTML = Number(d.library_cap_gb) > 0
     ? `<span>${prCommaNum(d.library_cap_gb, 0)}</span> <span class="unit">GB</span>` : 'Off';
 }
@@ -801,6 +825,9 @@ function _fetchJson(url, options = {}, timeoutMs = 8000) {
 function _renderLastRunValue(el, text) {
   const s = String(text ?? '');
   const i = s.indexOf(':');
+  // Skip redundant DOM churn when SSR already rendered the exact formatted time
+  // and its blinking-colon wrapper (B8).
+  if (el.textContent === s && el.querySelectorAll('.last-run-colon').length === (i >= 0 ? 1 : 0)) return;
   el.replaceChildren();
   if (i < 0) { el.textContent = s; return; }
   const colon = document.createElement('span');
@@ -1036,12 +1063,16 @@ function downloadDeletedHistory(btn) {
   }
 }
 
+let _dhReqSeq = 0;
+
 async function loadDeletedHistory() {
   const summary = document.getElementById('deleted-history-summary');
   const wrap = document.getElementById('deleted-history-wrap');
   const empty = document.getElementById('deleted-history-empty');
   const pager = document.getElementById('deleted-history-pager');
   const eraseBtn = document.getElementById('btn-clear-deleted-log');
+  const seq = ++_dhReqSeq;
+  const view = _dhView;
   if (summary) summary.textContent = 'Loading…';
   if (wrap) wrap.hidden = true;
   if (empty) { empty.hidden = false; empty.textContent = 'Loading…'; }
@@ -1053,9 +1084,10 @@ async function loadDeletedHistory() {
   _dhLoading = true;
   const dlBtn = document.getElementById('btn-download-deleted-log');
   if (dlBtn) dlBtn.disabled = true;
-  if (eraseBtn) { eraseBtn.hidden = _dhView === 'marked'; eraseBtn.disabled = true; }
+  if (eraseBtn) { eraseBtn.hidden = view === 'marked'; eraseBtn.disabled = true; }
   try {
     const d = await _fetchJson(`/api/logs/deleted?limit=all&${prTimeQuery()}&_=${Date.now()}`, { cache: 'no-store' }, 12000);
+    if (seq !== _dhReqSeq) return;  // superseded by a newer view open/toggle
     _dhLoading = false;
     const count = Number(d.count || 0);
     const marked = Array.isArray(d.marked) ? d.marked : [];
@@ -1070,7 +1102,7 @@ async function loadDeletedHistory() {
       // ordering — repeating "next in line if more space is needed" down two
       // thousand rows is the same sentence in the column a reader is scanning
       // for what's different about each row.
-      summary.textContent = _dhView === 'marked'
+      summary.textContent = view === 'marked'
         ? (imminentCount
             ? (_redlineOnly
                 ? `Redline is breached — ${imminentCount} marked to delete on the next Cleanup, ${marked.length - imminentCount} eligible behind them in the order they would go.`
@@ -1086,7 +1118,7 @@ async function loadDeletedHistory() {
     }
     // One list per view (both already come newest-first / in plan order from
     // the server): the left button shows the queue, the stats button the history.
-    _dhRows = _dhView === 'marked'
+    _dhRows = view === 'marked'
       ? marked.map(e => Object.assign({ _kind: 'marked' }, e))
       : deleted.map(e => Object.assign({ _kind: 'deleted' }, e));
     _dhPageIdx = 0;
@@ -1095,7 +1127,7 @@ async function loadDeletedHistory() {
     // list is on screen.
     _dhDeletedCount = count;
     if (eraseBtn) {
-      eraseBtn.hidden = _dhView === 'marked';
+      eraseBtn.hidden = view === 'marked';
       eraseBtn.disabled = _active || count <= 0;
     }
     if (dlBtn) {
@@ -1103,6 +1135,7 @@ async function loadDeletedHistory() {
       dlBtn.title = _active ? 'Available when the run finishes' : '';
     }
   } catch (err) {
+    if (seq !== _dhReqSeq) return;
     _dhLoading = false;
     if (summary) summary.textContent = 'Could not load the deletion history.';
     _dhRows = [];
@@ -1112,7 +1145,7 @@ async function loadDeletedHistory() {
     if (pager) pager.hidden = true;
     // Keep the actions ghosted — there is nothing valid to download or erase.
     if (dlBtn) dlBtn.disabled = true;
-    if (eraseBtn) { eraseBtn.hidden = _dhView === 'marked'; eraseBtn.disabled = true; }
+    if (eraseBtn) { eraseBtn.hidden = view === 'marked'; eraseBtn.disabled = true; }
   }
 }
 
@@ -1230,7 +1263,7 @@ function _applyButtonStates() {
   const refresh = document.getElementById('btn-summary-refresh');
   if (sim) sim.disabled = busy || !_simulateOk;
   if (live) live.disabled = busy || !_cleanupOk;
-  if (stopBtn) stopBtn.disabled = !_active || _runStartPending;
+  if (stopBtn) stopBtn.disabled = !_active || _runStartPending || _stopPending;
   if (refresh) {
     refresh.disabled = busy || !_summaryOk;
     refresh.classList.toggle('is-spinning', _summaryBusy);
@@ -1638,8 +1671,17 @@ function _currentDeficits() {
   return d;
 }
 
+let _logPendingLines = null;
+
 async function refreshLastLog(lines = 500) {
-  if (_logFetchInFlight) return;
+  if (_logFetchInFlight) {
+    // Queue larger requests (e.g. 'all' from "Show detailed log") so an
+    // in-flight 200-line poll never silently drops a full-log request (B89).
+    if (lines === 'all' || (_logPendingLines !== 'all' && Number(lines) > Number(_logPendingLines || 0))) {
+      _logPendingLines = lines;
+    }
+    return;
+  }
   _logFetchInFlight = true;
   try {
     const d = await _fetchJson(`/api/logs/last?lines=${lines}&${prTimeQuery()}&_=${Date.now()}`, { cache: 'no-store' }, 10000);
@@ -1652,6 +1694,11 @@ async function refreshLastLog(lines = 500) {
     // not blank the dashboard or mark the run as finished.
   } finally {
     _logFetchInFlight = false;
+    if (_logPendingLines !== null) {
+      const nextLines = _logPendingLines;
+      _logPendingLines = null;
+      refreshLastLog(nextLines);
+    }
   }
 }
 
@@ -1842,10 +1889,16 @@ async function stopRun() {
 
 _formatInitialTimestamps();
 _initDashboardTooltips();
-// Draw the storage bar's library segment and threshold markers from the
-// server-rendered values so they show before the first status poll lands.
+// Draw the storage bar and run progress panel from the server-rendered values
+// so they show immediately with no repaint or 0 -> 100% bar sweep (B8).
 _positionStorageBar(_bootDisk, _bootLibraryGb);
-refreshProgress();
+if (_bootProgress && _bootProgress.status) {
+  _progressKnown = true;
+  renderProgress(_bootProgress, { instant: true });
+  if (_active) refreshProgress();
+} else {
+  refreshProgress();
+}
 document.getElementById('log-window-header')?.addEventListener('pointerdown', _logDragStart);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !document.getElementById('log-window')?.hidden) closeLogWindow();

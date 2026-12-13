@@ -17,10 +17,8 @@ right is not the property anyone cares about; the property is that the control
 is actually disabled, and those are two different things joined by a template.
 """
 import json
-import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]

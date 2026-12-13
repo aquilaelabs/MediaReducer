@@ -129,7 +129,7 @@ full_weight = scores(cfg)
 check("a watch-weight change re-scores the eligible seasons on read",
       no_weight != full_weight, f"{no_weight} vs {full_weight}")
 
-# ── ...which is exactly why no TV key asks for a reconcile ────────────────
+# ── TV settings reconcile too so stale TV marks and tv_share stay in sync (B67) ──
 launched = []
 _real_run = A.run_reconcile
 A.run_reconcile = lambda **kw: launched.append(kw)
@@ -140,8 +140,9 @@ try:
                      ("TV_MAX_SEASON_EPISODES", 5)):
         launched.clear()
         r = A._reconcile_after_save(old, {**old, key: new}, source="test")
-        check(f"{key} needs no reconcile — its side is derived on read",
-              r == "none" and not launched, f"{r} {launched}")
+        check(f"{key} launches pure reconcile to keep TV marks and pool split in sync",
+              r == "started" and launched and launched[0]["refetch"] is False,
+              f"{r} {launched}")
 
     # The movie half has no such luxury: its queue is stored, so the save has
     # to rebuild it. Both mechanisms, one promise.

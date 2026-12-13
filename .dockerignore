@@ -25,3 +25,17 @@ README.md
 docs/
 CLAUDE.md
 docker-compose.yml
+# Local runtime state / captures must never enter the build context.
+config.json
+config/
+logs/
+dist/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.tmp
+progress.json
+last_run_report.json
+title.ratings.tsv
+title.ratings.tsv.gz

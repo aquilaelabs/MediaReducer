@@ -85,10 +85,11 @@ CREATE TABLE IF NOT EXISTS movies (
     excluded     INTEGER,
     source_id    TEXT,
     jf_source_id TEXT,
-    -- tmdb_id / section_id are the Radarr identity an incremental forget needs, so
-    -- a queue the reconcile rebuilds from the snapshot keeps it. Untyped = BLOB
-    -- affinity to round-trip the exact int-or-str the media API returned.
+    -- tmdb_id / imdb_id / section_id are external IDs kept for protection
+    -- checks and Radarr forgets. Untyped = BLOB affinity to round-trip exact
+    -- int-or-str values.
     tmdb_id,
+    imdb_id,
     section_id,
     -- 'movie' or 'tv'. Every deletion path filters on it, so a TV row in the
     -- snapshot can never be swept into a movie plan.
@@ -139,6 +140,7 @@ CREATE TABLE IF NOT EXISTS queue (
     -- metadata cache) they get NO type = BLOB affinity to round-trip the exact
     -- int-or-str the API returned.
     tmdb_id,
+    imdb_id,
     section_id,
     -- Picture quality, so a delete from the queue makes the same Quality bias
     -- pick the plan did.
@@ -185,48 +187,96 @@ def _schema_fingerprint() -> str:
     return _SCHEMA_FINGERPRINT
 
 
+def _schema_statements() -> list[str]:
+    """Split _SCHEMA into individual DDL statements so we can run them inside a
+    single explicit transaction instead of conn.executescript() (which issues an
+    implicit COMMIT before running, breaking atomicity of DROP+CREATE, B47)."""
+    stmts = []
+    buf = []
+    for line in _SCHEMA.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("--"):
+            continue
+        buf.append(line)
+        if stripped.endswith(";"):
+            stmts.append("\n".join(buf))
+            buf = []
+    if buf:
+        stmts.append("\n".join(buf))
+    return stmts
+
+
+_SCHEMA_STATEMENTS = _schema_statements()
+
+
+def _path_identity(path_key: str):
+    """(path_key, st_dev, st_ino) for a non-empty DB file, or (path_key, None, None)
+    when missing or 0-byte. Checking st_size > 0 ensures a freshly recreated 0-byte
+    DB that reuses a freed inode (common on ext4) still runs schema init."""
+    try:
+        st = Path(path_key).stat()
+        if st.st_size == 0:
+            return (path_key, None, None)
+        return (path_key, st.st_dev, st.st_ino)
+    except OSError:
+        return (path_key, None, None)
+
+
 def _apply_pragmas_and_schema(conn, path_key: str) -> None:
     conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
-    if path_key in _initialized:
+    ident = _path_identity(path_key)
+    if ident[1] is not None and ident in _initialized:
         return
     # Double-checked: the fast path above never takes the lock, so already-init
-    # paths (the common case) pay nothing. Only a first connect enters here, and
-    # the lock serializes concurrent first connects so exactly one runs the schema
-    # setup / fingerprint rebuild while the others wait and then see it done.
+    # paths (the common case) pay nothing. Only a first connect (or replaced
+    # file inode) enters here, and the lock serializes concurrent first connects.
     with _init_lock:
-        if path_key in _initialized:
+        ident = _path_identity(path_key)
+        if ident[1] is not None and ident in _initialized:
             return
         # journal_mode=WAL can't run inside a transaction; a fresh connection has
-        # none open. synchronous=NORMAL is the WAL-safe durability level (a crash
-        # can lose the last commit but never corrupts, acceptable for a cache the
-        # next scan/Simulate repopulates).
+        # none open. synchronous=NORMAL is the WAL-safe durability level.
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
-        conn.executescript(_SCHEMA)
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (json.dumps(SCHEMA_VERSION),),
-        )
-        _guard_schema_fingerprint(conn)
-        conn.commit()
-        _initialized.add(path_key)
+        # Run DDL + schema_version + fingerprint rebuild atomically inside one
+        # BEGIN IMMEDIATE transaction (B47: never executescript which commits
+        # DROP TABLE before CREATE TABLE).
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in _SCHEMA_STATEMENTS:
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(SCHEMA_VERSION),),
+            )
+            _guard_schema_fingerprint(conn)
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        new_ident = _path_identity(path_key)
+        if new_ident[1] is not None:
+            # Drop stale inode entries for the same path_key
+            for old in [x for x in _initialized if isinstance(x, tuple) and x[0] == path_key]:
+                _initialized.discard(old)
+            _initialized.add(new_ident)
 
 
 def _guard_schema_fingerprint(conn) -> None:
     """If db.py (the schema + row mapping) changed since this store was written,
     its tables may not match the current column layout. CREATE TABLE IF NOT
     EXISTS won't alter an existing table, so rebuild the code-derived tables from
-    scratch. Runs once per process on the first connect, BEFORE any read, so both
-    the app and the engine are protected. last_cleanup_date (the daily schedule)
-    survives; the rebuilt cache is repopulated by the next scan/Simulate."""
+    scratch inside the caller's BEGIN IMMEDIATE transaction. Runs once per
+    process on the first connect, BEFORE any read. last_cleanup_date survives;
+    code_reset_pending is set so the dashboard reports the wipe (B80)."""
     current = _schema_fingerprint()
     stored = _get_meta_opt(conn, "schema_fingerprint")
     if stored == current:
         return
-    # A brand-new empty store just gets stamped; one that already holds data
-    # written by a different db.py layout is rebuilt. (A store that predates this
-    # guard has no fingerprint but may carry data; code_checksum tells them apart.)
     has_data = _get_meta_opt(conn, "code_checksum") is not _MISSING
     if stored is not _MISSING or has_data:
         kept_date = get_meta(conn, "last_cleanup_date")
@@ -234,13 +284,11 @@ def _guard_schema_fingerprint(conn) -> None:
             conn.execute(f"DROP TABLE IF EXISTS {table}")
         for key in _CODE_DERIVED_META + ("code_checksum",):
             conn.execute("DELETE FROM meta WHERE key=?", (key,))
-        conn.executescript(_SCHEMA)   # recreate the dropped tables at the current layout
+        for stmt in _SCHEMA_STATEMENTS:
+            conn.execute(stmt)
         if kept_date is not None:
             set_meta(conn, "last_cleanup_date", kept_date)
-        # This rebuild empties the data tables but runs outside transaction() (which
-        # is what normally bumps _gen), so advance the generation here too, else an
-        # app that already memoized the pre-rebuild snapshot keeps serving it (the
-        # WAL main-file size may not change to invalidate the file-identity memo).
+        set_meta(conn, "code_reset_pending", True)
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('_gen', '1') "
             "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1")
@@ -414,6 +462,7 @@ def _movie_row_to_dict(r) -> dict:
         "favorite": bool(r["favorite"]),
         "excluded": bool(r["excluded"]),
         "tmdb_id": r["tmdb_id"],
+        "imdb_id": r["imdb_id"],
         "section_id": r["section_id"],
         "media_type": r["media_type"] or "movie",
         "tv_status": r["tv_status"],
@@ -438,6 +487,7 @@ def _queue_row_to_entry(r) -> dict:
         "marked_at": r["marked_at"],
         "delay_days": r["delay_days"],
         "tmdb_id": r["tmdb_id"],
+        "imdb_id": r["imdb_id"],
         "section_id": r["section_id"],
         "resolution": r["resolution"],
         "bitrate": r["bitrate"] or 0,
@@ -454,11 +504,11 @@ def _queue_row_to_entry(r) -> dict:
 _MOVIE_COLUMNS = ("ord", "path", "title", "year", "rating", "votes", "plays",
                   "users", "last_played", "size_gb", "size_bytes", "added_at",
                   "protected", "favorite", "excluded", "source_id",
-                  "jf_source_id", "tmdb_id", "section_id", "media_type", "tv_status", "tv_episodes", "tv_episodes_watched", "tv_seasons", "tv_in_scope",
+                  "jf_source_id", "tmdb_id", "imdb_id", "section_id", "media_type", "tv_status", "tv_episodes", "tv_episodes_watched", "tv_seasons", "tv_in_scope",
                   "tv_scope_conflict", "resolution", "bitrate", "video_codec",
                   "hardlinked")
 _QUEUE_COLUMNS = ("path", "ord", "title", "score", "size_bytes", "marked_at",
-                  "delay_days", "tmdb_id", "section_id",
+                  "delay_days", "tmdb_id", "imdb_id", "section_id",
                   "resolution", "bitrate", "video_codec")
 
 
@@ -497,7 +547,7 @@ def _replace_type_rows(conn, media_type: str, rows_list) -> None:
           m.get("size_gb"), m.get("size_bytes"), m.get("added_at"),
           1 if m.get("protected") else 0, 1 if m.get("favorite") else 0,
           1 if m.get("excluded") else 0,
-          m.get("source_id"), m.get("jf_source_id"), m.get("tmdb_id"), m.get("section_id"),
+          m.get("source_id"), m.get("jf_source_id"), m.get("tmdb_id"), m.get("imdb_id"), m.get("section_id"),
           m.get("media_type") or media_type, m.get("tv_status"),
           m.get("tv_episodes"), m.get("tv_episodes_watched"),
           json.dumps(m["tv_seasons"]) if m.get("tv_seasons") else None,
@@ -528,10 +578,19 @@ def delete_movies(conn, paths) -> None:
     MediaReducer): no deleting path rewrites the snapshot after it deletes, so
     without this a deleted title would linger as a phantom row until the next
     full scan, and a settings save's rebuild would mark it again."""
-    rows = [(str(p),) for p in (paths or ()) if p]
-    if not rows:
+    expanded: set[str] = set()
+    for p in (paths or ()):
+        if not p:
+            continue
+        s = str(p)
+        expanded.add(s)
+        try:
+            expanded.add(str(Path(s).resolve(strict=False)))
+        except Exception:
+            pass
+    if not expanded:
         return
-    conn.executemany("DELETE FROM movies WHERE path=?", rows)
+    conn.executemany("DELETE FROM movies WHERE path=?", [(p,) for p in expanded])
 
 
 def update_movie_watch(conn, updates: dict) -> None:
@@ -563,7 +622,7 @@ def replace_queue(conn, entries: dict) -> None:
         # last rather than aborting the whole write on the PRIMARY KEY conflict.
         _insert_sql("queue", _QUEUE_COLUMNS, or_replace=True),
         [(str(path), i, e.get("title"), e.get("score"), e.get("size_bytes"),
-          e.get("marked_at"), e.get("delay_days"), e.get("tmdb_id"), e.get("section_id"),
+          e.get("marked_at"), e.get("delay_days"), e.get("tmdb_id"), e.get("imdb_id"), e.get("section_id"),
           e.get("resolution"), e.get("bitrate") or 0, e.get("video_codec"))
          for i, (path, e) in enumerate((entries or {}).items()) if isinstance(e, dict)],
     )
@@ -603,24 +662,31 @@ def read_snapshot(conn):
 def read_pending_doc(db_path) -> dict:
     """The marked & eligible queue document {schema, entries, plan_config,
     monitor_dirs}, or {} when no plan has been written. Targeted read (queue
-    table + pending meta only) so the frequent pending consults don't drag in the
-    whole movie snapshot."""
+    table + pending meta only) wrapped in a single BEGIN snapshot so multi-table
+    reads are never torn across a concurrent engine commit (B47)."""
     if not Path(db_path).exists():
         return {}
     with connect(db_path) as conn:
-        schema = _get_meta_opt(conn, "pending_schema")
-        if schema is _MISSING:
-            return {}
-        rows = conn.execute("SELECT * FROM queue ORDER BY ord").fetchall()
-        doc = {"schema": schema,
-               "entries": {r["path"]: _queue_row_to_entry(r) for r in rows}}
-        plan_config = _get_meta_opt(conn, "pending_plan_config")
-        if plan_config is not _MISSING:
-            doc["plan_config"] = plan_config
-        monitor_dirs = _get_meta_opt(conn, "pending_monitor_dirs")
-        if monitor_dirs is not _MISSING:
-            doc["monitor_dirs"] = monitor_dirs
-        return doc
+        conn.execute("BEGIN")
+        try:
+            schema = _get_meta_opt(conn, "pending_schema")
+            if schema is _MISSING:
+                return {}
+            rows = conn.execute("SELECT * FROM queue ORDER BY ord").fetchall()
+            doc = {"schema": schema,
+                   "entries": {r["path"]: _queue_row_to_entry(r) for r in rows}}
+            plan_config = _get_meta_opt(conn, "pending_plan_config")
+            if plan_config is not _MISSING:
+                doc["plan_config"] = plan_config
+            monitor_dirs = _get_meta_opt(conn, "pending_monitor_dirs")
+            if monitor_dirs is not _MISSING:
+                doc["monitor_dirs"] = monitor_dirs
+            return doc
+        finally:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
 
 def _compose(conn) -> dict:
@@ -655,12 +721,19 @@ def _compose(conn) -> dict:
 
 
 def read_cache_dict(db_path) -> dict:
-    """The whole store composed as a single dict. Used by the app's memoized read;
-    the engine uses load_cache() (same shape, plus the code guard)."""
+    """The whole store composed as a single dict inside one read snapshot (B47).
+    Used by the app's memoized read; the engine uses load_cache()."""
     if not Path(db_path).exists():
         return {}        # absent store composes to the empty dict; don't create it
     with connect(db_path) as conn:
-        return _compose(conn)
+        conn.execute("BEGIN")
+        try:
+            return _compose(conn)
+        finally:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
 
 def store_is_readable(db_path) -> bool:
@@ -724,7 +797,10 @@ def reset_store(db_path) -> None:
     database that replaces it, since its header salt no longer matches and
     SQLite discards it."""
     with _init_lock:
-        _initialized.discard(str(Path(db_path)))
+        path_str = str(Path(db_path))
+        _initialized.discard(path_str)
+        for old in [x for x in _initialized if isinstance(x, tuple) and x[0] == path_str]:
+            _initialized.discard(old)
         failed = []
         for fp in db_files(db_path):
             try:
@@ -744,4 +820,7 @@ def forget_initialized(db_path=None) -> None:
         if db_path is None:
             _initialized.clear()
         else:
-            _initialized.discard(str(Path(db_path)))
+            path_str = str(Path(db_path))
+            _initialized.discard(path_str)
+            for old in [x for x in _initialized if isinstance(x, tuple) and x[0] == path_str]:
+                _initialized.discard(old)

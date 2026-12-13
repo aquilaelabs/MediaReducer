@@ -19,10 +19,8 @@ wrong deletion:
      run's season side, showing a movie-only message that did not match what
      was actually sent — in the feature whose point is showing the message.
 """
-import json
 import sys
 import time
-import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -104,7 +102,7 @@ E.log = lambda m="", **k: None
 E.log_stage = lambda *a, **k: None
 E.log_blank = lambda: None
 E.emit_progress = lambda **k: None
-E._revalidate_pending_marks = lambda deficit: calls.append(deficit)
+E._revalidate_pending_marks = lambda deficit, **kw: calls.append(deficit)
 E._daily_deficit_bytes = lambda u, m, l: 123
 E.get_usage_info = lambda: {"used_gb": 100.0, "free": 900 * GB, "total": 1000 * GB}
 

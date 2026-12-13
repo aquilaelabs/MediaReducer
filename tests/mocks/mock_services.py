@@ -133,4 +133,4 @@ def start_mock_services(**kwargs) -> MockServices:
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8766
     m = MockServices()
-    HTTPServer(("0.0.0.0", port), _make_handler(m)).serve_forever()
+    HTTPServer(("127.0.0.1", port), _make_handler(m)).serve_forever()

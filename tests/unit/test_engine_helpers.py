@@ -8,7 +8,6 @@ persists a bad config, a wrong dedup double-counts plays, an unbounded gunzip is
 a decompression bomb, and a lax TSV parser skews every deletion score. All run
 hermetically (monkeypatched API, in-memory gzip, temp files)."""
 import gzip
-import io
 import os
 import sys
 import tempfile
