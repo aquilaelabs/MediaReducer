@@ -2016,6 +2016,9 @@ _run_manual    = False
 _run_start     = None          # datetime
 _run_process   = None          # subprocess.Popen
 _run_stop_requested = threading.Event()
+_tv_pass_active = False
+_tv_pass_done = threading.Event()
+_tv_pass_done.set()
 _shutting_down = False         # a container/app shutdown signal is being handled
 _summary_active = False        # background Summary (debug_info) stats refresh in progress
 _summary_queued = False        # coalesced follow-up Summary requested while one is active
@@ -2635,7 +2638,7 @@ def run_script(mode_override: str | None = None, manual: bool = False,
         _clear_run_report(output_dir())
 
     def _worker():
-        global _run_active, _run_process
+        global _run_active, _run_process, _tv_pass_active
         try:
             env = os.environ.copy()
             env["MEDIAREDUCER_CONFIG"] = str(CONFIG_PATH)
@@ -2671,10 +2674,18 @@ def run_script(mode_override: str | None = None, manual: bool = False,
                     # season side sat out its delay while the movies went, and
                     # since the seasons' share is subtracted from the movie
                     # target first, the run freed less than it was asked for.
-                    _tv_report = _run_tv_cleanup_pass(_tv_pass_cfg,
-                                                      execute=_tv_exec,
-                                                      immediate=manual,
-                                                      run_started_at=_run_started_at)
+                    with _run_lock:
+                        _tv_pass_active = True
+                        _tv_pass_done.clear()
+                    try:
+                        _tv_report = _run_tv_cleanup_pass(_tv_pass_cfg,
+                                                          execute=_tv_exec,
+                                                          immediate=manual,
+                                                          run_started_at=_run_started_at)
+                    finally:
+                        with _run_lock:
+                            _tv_pass_active = False
+                            _tv_pass_done.set()
                 else:
                     _stamp_tv_share(0)
             except Exception as e:
@@ -2682,6 +2693,7 @@ def run_script(mode_override: str | None = None, manual: bool = False,
                 _stamp_tv_share(0)
 
             if _run_stop_requested.is_set():
+                _mark_progress_terminal("stopped", "Run stopped.", force=False)
                 return
 
             proc = subprocess.Popen(
@@ -2807,14 +2819,31 @@ def force_stop_script():
     signal until the kernel lets it go, so this waits for the process to
     actually die and reports what happened instead of assuming it worked."""
     with _run_lock:
-        active, proc = _run_active, _run_process
+        active, proc, tv_active = _run_active, _run_process, _tv_pass_active
         if not active:
             return False, "No active run."
         _run_stop_requested.set()
     if proc is None:
+        if tv_active:
+            # B69: An in-process TV season pass is executing before engine.py
+            # spawns. _run_stop_requested tells it to stop between seasons/files;
+            # wait briefly for it to unwind and mark progress.json terminal.
+            _tv_pass_done.wait(timeout=FORCE_STOP_WAIT_S)
+            _mark_progress_terminal(
+                "stopped",
+                "Run force-stopped during TV cleanup. Deletions already made are permanent.",
+                force=True,
+            )
+            if _tv_pass_done.is_set():
+                return True, "Run stopped during TV cleanup. Settings unlock as soon as the dashboard refreshes."
+            return False, (
+                "Stop was signalled, but the in-process TV cleanup pass is still waiting "
+                "on a network or storage call.")
         # Flagged active but the process was never assigned: the launcher is in
         # the window between claiming the run and Popen returning. The stop
-        # request set above makes it bail there, so this is already handled.
+        # request set above makes it bail there; still stamp progress terminal.
+        _mark_progress_terminal(
+            "stopped", "Run force-stopped before the engine started.", force=True)
         return True, "The run was stopping before it started; nothing to kill."
     if proc.poll() is not None:
         return True, "The run had already ended; the dashboard will catch up."
@@ -3078,12 +3107,22 @@ def _reconcile_worker(refetch: bool, trigger: str) -> None:
     # the reconcile movie-only, which is what it always was.
     rid = None
     try:
-        order = _reconcile_season_order(load_config())
+        rec_cfg = load_config()
+        order = _reconcile_season_order(rec_cfg)
         if order is not None:
             rid = time.time()
             _stamp_tv_season_order(order, rid)
             _TV_PASS_PLAN.clear()
             _TV_PASS_PLAN.update(run=rid, order=order)
+        elif not _tv_cleanup_armed(rec_cfg):
+            # B67: TV cleanup was turned off (or disarmed) — drop stale TV marks
+            # and reset tv_share to 0 so the movie reconcile covers the full deficit.
+            st = _tv_cleanup_state()
+            if st.get("marked"):
+                st["marked"] = {}
+                _save_tv_cleanup_state(st)
+            _stamp_tv_share(0)
+            _TV_PASS_PLAN.clear()
     except Exception:
         rid = None
     try:
@@ -3127,18 +3166,13 @@ def run_reconcile(*, refetch: bool, trigger: str) -> None:
 # Plan-affecting settings that reconcile in place on save. PURE keys recompute from
 # the snapshot with no server call; REFETCH keys change a protection SOURCE, so the
 # reconcile re-fetches the live protected/favorite sets first.
-#
-# No TV_* key is here, and that is not an omission. The movie queue is STORED, so
-# nothing recomputes it on read and a save has to rebuild it. Seasons are not
-# stored at all — _tv_eligible_entries derives them from the snapshot against the
-# current config every time they are read — so the next status poll already
-# reflects a saved TV change and a reconcile would rebuild nothing. Adding one
-# here would spawn a run whose first act is to filter TV rows back out
-# (reconcile_from_snapshot is movie-only by design) and redo the movie queue for
-# nothing. test_settings_take_effect_on_save pins both halves.
+# TV settings are included so turning TV cleanup off or changing TV scoring/eligibility
+# rebuilds the shared pool split, TV season marks, and tv_share alongside the movie queue.
 _RECONCILE_PURE_KEYS = (
     "SCORE_BALANCE", "GRACE_PERIOD_DAYS", "MAX_IMDB_RATING", "NEAR_TIE_PTS",
     "QUALITY_BIAS", "MAX_STALENESS_MONTHS", "SKIP_UNPLAYED_MOVIES", "MOVIE_CLEANUP_ENABLED",
+    "TV_CLEANUP_ENABLED", "TV_SEASON_ELIGIBILITY", "TV_MAX_SEASON_EPISODES",
+    "TV_WATCH_WEIGHT", "TV_SERIES_WATCH_BUMP",
     "HEADROOM_GB", "REDLINE_GB", "REDLINE_ONLY_MODE", "MAX_LIBRARY_GB",
 )
 _RECONCILE_REFETCH_KEYS = (
@@ -4284,10 +4318,26 @@ def _plex_series_inventory(conn: dict) -> list | None:
                 except (TypeError, ValueError):
                     pass
                 # A show with no Location still needs a folder: derive the
-                # series dir from an episode file (file → season dir → series).
+                # series dir from an episode file. Only climb two levels when
+                # the episode's parent looks like a season subfolder (or its
+                # grandparent matches the show title) — flat Plex libraries
+                # (/data/tv/Show/S01E01.mkv) keep `parent` as the series dir
+                # instead of climbing into the library root (B68).
                 if not show["path"] and first_file:
                     parent = PurePosixPath(first_file).parent
-                    show["path"] = str(parent.parent if parent.parent.name else parent)
+                    is_season_dir = bool(re.match(
+                        r"^(?:season\s*\d+|s\d+|specials?)$",
+                        parent.name.strip(), re.I))
+                    norm_title = _norm_series_title(show["title"])
+                    gp_matches_show = bool(
+                        norm_title and parent.parent.name
+                        and _norm_series_title(parent.parent.name).startswith(norm_title)
+                        and not _norm_series_title(parent.name).startswith(norm_title)
+                    )
+                    if (is_season_dir or gp_matches_show) and parent.parent.name:
+                        show["path"] = str(parent.parent)
+                    else:
+                        show["path"] = str(parent)
     except Exception:
         return None
     rows = []
@@ -4355,6 +4405,11 @@ def _merge_tv_sources(jf_rows: list | None, px_rows: list | None) -> list:
             base = by_title.get(k)
             if base is not None and i and _imdb(base) and _imdb(base) != i:
                 base = None   # same title and year, different shows
+        # B68: Do not merge a second Jellyfin series row into a row that already
+        # carries a jf_source_id (either already merged with another Jellyfin row
+        # or itself a Jellyfin-only row); keep duplicate Jellyfin rows separate.
+        if base is not None and base.get("jf_source_id"):
+            base = None
         if base is None:
             while k in by_title:
                 k = (k[0], k[1], id(r))
@@ -5629,6 +5684,76 @@ def _tv_pass_plan_for_run(cfg: dict, effective_mode: str | None):
     return _is_cleanup_mode(effective_mode)
 
 
+_TV_HISTORY_COLLAPSE_FLOOR = 5
+_TV_HISTORY_COLLAPSE_RATIO = 0.25
+
+
+def _tv_season_watched(season: dict) -> bool:
+    if not isinstance(season, dict):
+        return False
+    return bool((season.get("eps_watched") or 0) > 0 or (season.get("last_played") or 0) > 0)
+
+
+def _tv_row_match_keys(row: dict) -> list[str]:
+    keys: list[str] = []
+    for k in ("source_id", "jf_source_id"):
+        v = str(row.get(k) or "").strip()
+        if v:
+            keys.append(v)
+    imdb = str(row.get("imdb_id") or "").strip().lower()
+    if imdb.startswith("tt"):
+        keys.append(f"imdb:{imdb}")
+    p = str(row.get("path") or "").strip()
+    if p:
+        keys.append(f"path:{p}")
+    t = _norm_series_title(row.get("title"))
+    if t:
+        keys.append(f"ty:{t}:{row.get('year') or ''}")
+    return keys
+
+
+def _tv_watch_history_collapse(old_rows: list | None, new_rows: list | None) -> tuple[int, int] | None:
+    """(watched_before, watched_now) over TV seasons present in both snapshots
+    when the fresh pass's watched-season count collapses below
+    _TV_HISTORY_COLLAPSE_RATIO of the prior snapshot (mirrors engine.py B14)."""
+    new_by_key: dict[str, dict[int, dict]] = {}
+    for row in new_rows or []:
+        if not isinstance(row, dict) or row.get("media_type") != "tv":
+            continue
+        smap = {int(s["n"]): s for s in (row.get("tv_seasons") or [])
+                if isinstance(s, dict) and s.get("n") is not None}
+        if not smap:
+            continue
+        for mk in _tv_row_match_keys(row):
+            new_by_key.setdefault(mk, smap)
+
+    old_watched = new_watched = 0
+    for row in old_rows or []:
+        if not isinstance(row, dict) or row.get("media_type") != "tv":
+            continue
+        new_smap = None
+        for mk in _tv_row_match_keys(row):
+            if mk in new_by_key:
+                new_smap = new_by_key[mk]
+                break
+        if new_smap is None:
+            continue
+        for s in row.get("tv_seasons") or []:
+            if not isinstance(s, dict) or s.get("n") is None:
+                continue
+            sn = int(s["n"])
+            if sn not in new_smap or not _tv_season_watched(s):
+                continue
+            old_watched += 1
+            if _tv_season_watched(new_smap[sn]):
+                new_watched += 1
+    if old_watched < _TV_HISTORY_COLLAPSE_FLOOR:
+        return None
+    if new_watched >= old_watched * _TV_HISTORY_COLLAPSE_RATIO:
+        return None
+    return old_watched, new_watched
+
+
 def _run_tv_cleanup_pass(cfg: dict, *, execute: bool, immediate: bool = False,
                          run_started_at: float | None = None) -> dict:
     """The run's season side — fired with every engine run: refresh facts fail-closed,
@@ -5670,6 +5795,29 @@ def _run_tv_cleanup_pass(cfg: dict, *, execute: bool, immediate: bool = False,
         _stamp_tv_share(0)   # seasons will free nothing; the movie side covers it all
         print(f"TV cleanup: aborted fail-closed — {e}", flush=True)
         return _finish()
+
+    # B26: Guard against a watch-history reset (Tautulli/Jellyfin DB wiped) on
+    # the TV side, matching engine.py's B14 movie watch-history guard.
+    try:
+        _prev_snap, _snap_err = _read_library_snapshot()
+        _old_tv = [r for r in ((_prev_snap or {}).get("movies") or [])
+                   if isinstance(r, dict) and r.get("media_type") == "tv"]
+    except Exception:
+        _old_tv = []
+    _tv_drop = _tv_watch_history_collapse(_old_tv, rows)
+    if _tv_drop is not None:
+        _before_s, _now_s = _tv_drop
+        if execute:
+            report["aborted"] = (
+                f"TV watch history looks lost: {_before_s} seasons had been watched at the "
+                f"last scan, only {_now_s} now. Nothing was deleted. Restore watch history "
+                f"and run again, or run Simulate once to accept the reset."
+            )
+            _stamp_tv_share(0)
+            print(f"TV cleanup: aborted fail-closed — {report['aborted']}", flush=True)
+            return _finish()
+        print(f"TV cleanup: WARN watch history dropped from {_before_s} watched seasons to "
+              f"{_now_s} since the last scan — this Simulate accepts it.", flush=True)
 
     # The plan is built whether or not TV cleanup is on, and whether or not the
     # thresholds are safe to delete against. Off (or blocked) means seasons are
@@ -5886,16 +6034,28 @@ def _tv_season_relpaths(cfg: dict, sid: str, season_n,
             eps = (_jellyfin_get(url, key, f"/Shows/{jid}/Episodes",
                                  {"Fields": "Path,MediaSources"}, timeout=30) or {}).get("Items") or []
             for e in eps:
-                if not isinstance(e, dict) or not e.get("Path"):
+                if not isinstance(e, dict):
                     continue
                 try:
                     if int(e.get("ParentIndexNumber")) != int(season_n):
                         continue
                 except (TypeError, ValueError):
                     continue
-                want = next((_size(ms.get("Size")) for ms in e.get("MediaSources") or []
-                             if isinstance(ms, dict) and _size(ms.get("Size"))), 0)
-                files.append((str(e["Path"]), want))
+                # B68: Collect every distinct file path across MediaSources (so
+                # merged multi-version Jellyfin episodes do not orphan extra files)
+                # plus primary Path if not already listed.
+                seen_ep_paths = set()
+                ms_list = [ms for ms in (e.get("MediaSources") or []) if isinstance(ms, dict)]
+                for ms in ms_list:
+                    ms_path = str(ms.get("Path") or "").strip()
+                    if ms_path and ms_path not in seen_ep_paths:
+                        seen_ep_paths.add(ms_path)
+                        files.append((ms_path, _size(ms.get("Size"))))
+                primary = str(e.get("Path") or "").strip()
+                if primary and primary not in seen_ep_paths:
+                    want = next((_size(ms.get("Size")) for ms in ms_list if _size(ms.get("Size"))), 0)
+                    seen_ep_paths.add(primary)
+                    files.append((primary, want))
         elif sid.startswith("plex:"):
             url, token = conn.get("plex_url"), conn.get("plex_token")
             if not (url and token):
@@ -6137,6 +6297,8 @@ def _delete_tv_season(cfg: dict, entry: dict, report: dict) -> bool:
 
     season_files = []
     for rp, want in rels:
+        if _run_stop_requested.is_set():
+            return abort("stop requested")
         if not rp.parts or rp.is_absolute() or any(p in ("..", ".") for p in rp.parts):
             return abort(f"unsafe file path from the media server: {str(rp)!r}")
         target = series_dir.joinpath(*rp.parts)
@@ -9819,22 +9981,34 @@ def pending_count() -> int:
 
 
 def _unschedule_pending_marks() -> int:
-    """Null every running delay clock (marked_at) in the queue, keeping the
-    queue itself — it is the standing eligible deletion order in every mode,
-    and the engine's own satisfied-limits upkeep does exactly the same
-    (_revalidate_pending_marks). Returns how many marks were unscheduled.
+    """Null every running delay clock (marked_at) in the movie queue AND clear
+    TV season delay marks + tv_share, keeping the movie queue itself — it is the
+    standing eligible deletion order in every mode, and the engine's own
+    satisfied-limits upkeep does exactly the same (_revalidate_pending_marks).
+    Returns how many marks (movies + TV seasons) were unscheduled.
     Callers must ensure no run is active (the engine owns the queue during a
     run); the config-save path guards that by re-checking
-    _run_active/_summary_active under _run_lock right at the write. One targeted
-    UPDATE inside the WAL write transaction — every other table is untouched."""
+    _run_active/_summary_active under _run_lock right at the write."""
+    unscheduled = 0
     try:
         with _store_write() as conn:
             cur = conn.execute(
                 "UPDATE queue SET marked_at=NULL, delay_days=NULL "
                 "WHERE marked_at IS NOT NULL")
-            return cur.rowcount
+            unscheduled += cur.rowcount
     except Exception:
-        return 0
+        pass
+    try:
+        st = _tv_cleanup_state()
+        tv_marked = st.get("marked") or {}
+        if tv_marked:
+            unscheduled += len(tv_marked)
+            st["marked"] = {}
+            _save_tv_cleanup_state(st)
+            _stamp_tv_share(0)
+    except Exception:
+        pass
+    return unscheduled
 
 
 def _restart_pending_mark_clocks() -> int:
@@ -10514,7 +10688,7 @@ def dashboard():
                            deleted_count=deleted["count"],
                            deleted_reclaimed_bytes=deleted["reclaimed_bytes"],
                            deleted_reclaimed_label=deleted["reclaimed_label"],
-                           marked_count=pending_count() + _tv_eligible_count(cfg),
+                           marked_count=pending_count() + len(_tv_marked_entries(cfg)) + _tv_eligible_count(cfg),
                            marked_imminent=_marked_imminent_count(cfg),
                            delete_forecast=pending_delete_forecast(cfg),
                            delete_delay_days=_delete_delay_days(cfg),
@@ -10710,9 +10884,9 @@ def api_status():
         "deleted_count":           deleted["count"],
         "deleted_reclaimed_bytes": deleted["reclaimed_bytes"],
         "deleted_reclaimed_label": deleted["reclaimed_label"],
-        # Movies and seasons in one eligible order, one count — the same
-        # merged list the deletion-history window shows.
-        "marked_count":            _forecast["count"] + _tv_eligible_count(cfg),
+        # Movies and seasons (both marked and eligible) in one count — matching
+        # the merged list _pool_marked_entries() shows (B67).
+        "marked_count":            _forecast["count"] + len(_tv_marked_entries(cfg)) + _tv_eligible_count(cfg),
         # Redline-only: how many queue-front entries cover the current deficit
         # — the "marked" half of the dashboard's Marked & Queued button.
         "marked_imminent_count":   _marked_imminent_count(cfg),
@@ -12225,7 +12399,7 @@ def api_save_config():
         # mid-write does its own load/modify/save of the same file.
         pending_unscheduled = 0
         with _run_lock:
-            if (not _run_active and not _summary_active and pending_count()
+            if (not _run_active and not _summary_active and (pending_count() or _tv_marked_count())
                     and not _redline_only_mode_cfg(cfg)
                     and _threshold_snapshot(cfg) != _threshold_snapshot(saved_cfg)):
                 try:
