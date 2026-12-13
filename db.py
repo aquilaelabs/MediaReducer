@@ -210,10 +210,13 @@ _SCHEMA_STATEMENTS = _schema_statements()
 
 
 def _path_identity(path_key: str):
-    """(path_key, st_dev, st_ino) so an externally replaced/unlinked DB file is
-    detected and re-initialized instead of hitting 'no such table' (B80)."""
+    """(path_key, st_dev, st_ino) for a non-empty DB file, or (path_key, None, None)
+    when missing or 0-byte. Checking st_size > 0 ensures a freshly recreated 0-byte
+    DB that reuses a freed inode (common on ext4) still runs schema init."""
     try:
         st = Path(path_key).stat()
+        if st.st_size == 0:
+            return (path_key, None, None)
         return (path_key, st.st_dev, st.st_ino)
     except OSError:
         return (path_key, None, None)
@@ -817,4 +820,7 @@ def forget_initialized(db_path=None) -> None:
         if db_path is None:
             _initialized.clear()
         else:
-            _initialized.discard(str(Path(db_path)))
+            path_str = str(Path(db_path))
+            _initialized.discard(path_str)
+            for old in [x for x in _initialized if isinstance(x, tuple) and x[0] == path_str]:
+                _initialized.discard(old)

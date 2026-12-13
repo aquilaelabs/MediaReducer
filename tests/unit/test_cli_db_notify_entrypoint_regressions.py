@@ -142,6 +142,21 @@ with tempfile.TemporaryDirectory() as td:
     check("B80: replaced empty DB file at same path re-initializes schema cleanly",
           val == db.SCHEMA_VERSION, val)
 
+    # Truncate in place (keeps identical inode, simulating ext4 inode reuse)
+    for fp in db.db_files(dbp):
+        if fp != dbp:
+            fp.unlink(missing_ok=True)
+    dbp.write_bytes(b"")
+    with db.connect(dbp) as conn:
+        val_same_ino = db.get_meta(conn, "schema_version")
+    check("B80: 0-byte DB reusing same inode re-initializes schema cleanly",
+          val_same_ino == db.SCHEMA_VERSION, val_same_ino)
+
+    # forget_initialized(dbp) must evict tuple entries keyed by path
+    db.forget_initialized(dbp)
+    check("B80: forget_initialized(dbp) evicts tuple memo entries for dbp",
+          not any(isinstance(x, tuple) and x[0] == str(dbp) for x in db._initialized))
+
     # Simulate schema fingerprint change on populated DB
     with db.transaction(dbp) as conn:
         db.set_meta(conn, "code_checksum", "old")
