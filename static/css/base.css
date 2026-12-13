@@ -85,6 +85,7 @@
          object instead of two things parked together. */
       --field-inset: inset 0 1px 2px rgba(0,0,0,.26), inset 0 -1px 0 rgba(255,255,255,.045);
       --press-text:    #f6f4ef;
+      --press-danger-text: #fff7f7;
       /* Hover is the exact midpoint between a button's resting fill and its
          pressed one, so hovering reads as the button already moving toward the
          press rather than as a third unrelated color. Each mixes that family's
@@ -997,7 +998,7 @@
     /* Pager/toolbar variant: the same config-page dropdown look, but sized to
        sit inline beside .btn-sm buttons instead of filling a form row. */
     .app-select-inline {
-      display: inline-block; width: auto; min-height: 32px;
+      display: inline-block; width: auto; min-height: 34px;
       font-size: var(--fs-sm); font-weight: 600;
       padding: .3rem 1.9rem .3rem .7rem;
       background-position: right .6rem center;
@@ -1125,7 +1126,7 @@
       align-items: center;
       justify-content: center;
       gap: 7px;
-      min-height: 32px;
+      min-height: 34px;
       padding: 0 12px;
       border-radius: 10px;
       font-family: inherit;
@@ -1190,7 +1191,7 @@
       -webkit-backdrop-filter: none;
     }
     .btn-sm:not(.btn-close) {
-      min-height: 32px;
+      min-height: 34px;
       padding: 0 12px;
       border-radius: 10px;
       font-size: var(--fs-xs);
@@ -1310,7 +1311,7 @@
       --bs-btn-hover-bg: var(--bg-danger);
       --bs-btn-hover-border-color: var(--text-danger);
       --bs-btn-focus-shadow-rgb: 179, 106, 111;
-      --bs-btn-active-color: #fff7f7;
+      --bs-btn-active-color: var(--press-danger-text);
       --bs-btn-active-bg: var(--text-danger);
       --bs-btn-active-border-color: var(--text-danger);
       background: var(--bg-danger) !important;
@@ -1336,7 +1337,7 @@
     .btn-danger-action:first-child:active {
       background: var(--press-danger) !important;
       border-color: var(--press-danger) !important;
-      color: #fff7f7 !important;
+      color: var(--press-danger-text) !important;
       filter: none;
     }
     .btn-danger-action:disabled {
@@ -1346,10 +1347,10 @@
     }
     .btn-icon {
       box-sizing: border-box;
-      width: 32px;
-      height: 32px;
-      min-width: 32px;
-      min-height: 32px;
+      width: 34px;
+      height: 34px;
+      min-width: 34px;
+      min-height: 34px;
       padding: 0 !important;
       display: inline-flex;
       align-items: center;
@@ -1379,30 +1380,39 @@
       cursor: not-allowed;
     }
     a.btn-icon { text-decoration: none; }
-    /* Narrow screens: shrink the shared buttons and inline selects together so
-       toolbar/pager rows stay on one line instead of wrapping. Everything keeps
-       the same look — the whole control family just scales down in step. Must
-       sit AFTER the base .btn/.btn-sm/.btn-icon rules (equal specificity, last
-       wins). Deliberate touch-size overrides like the explorer's .ttop controls
-       still win on specificity and keep their larger tap targets. */
+    /* Phones & coarse pointers: keep tap targets at least 44px tall (design
+       platform line) while tightening horizontal padding on narrow screens so
+       toolbar and pager rows still fit cleanly without horizontal overflow. */
+    @media (pointer: coarse), (max-width: 520px) {
+      .btn:not(.btn-close), .btn-sm:not(.btn-close) {
+        min-height: 44px;
+      }
+      .btn-icon { width: 44px; height: 44px; min-width: 44px; min-height: 44px; padding: 0 !important; }
+      .app-select, .app-select-inline {
+        min-height: 44px;
+      }
+    }
+    @media (pointer: coarse) {
+      .form-control, .input-group-text {
+        min-height: 44px;
+      }
+    }
     @media (max-width: 520px) {
       .btn:not(.btn-close), .btn-sm:not(.btn-close) {
-        min-height: 28px; padding: 0 9px; font-size: var(--fs-2xs);
+        padding: 0 9px; font-size: var(--fs-2xs);
       }
-      .btn-icon { width: 28px; height: 28px; min-width: 28px; min-height: 28px; padding: 0 !important; }
       .app-select-inline {
-        min-height: 28px; font-size: var(--fs-xs);
+        font-size: var(--fs-xs);
         padding: .2rem 1.6rem .2rem .55rem;
         background-position: right .5rem center;
       }
     }
     @media (max-width: 390px) {
       .btn:not(.btn-close), .btn-sm:not(.btn-close) {
-        min-height: 26px; padding: 0 7px; font-size: var(--fs-2xs);
+        padding: 0 7px; font-size: var(--fs-2xs);
       }
-      .btn-icon { width: 26px; height: 26px; min-width: 26px; min-height: 26px; padding: 0 !important; }
       .app-select-inline {
-        min-height: 26px; font-size: var(--fs-2xs);
+        font-size: var(--fs-2xs);
         padding: .15rem 1.45rem .15rem .5rem;
         background-position: right .45rem center;
       }
@@ -1533,7 +1543,7 @@
       flex-direction: column;
       padding: 12px;
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 12px;
       background: var(--surface-2);
     }
     .filter-score-card > .input-label {
@@ -1546,11 +1556,11 @@
     .filter-score-card .input-group,
     .filter-score-control-row,
     .filter-score-toggle-row {
-      min-height: 42px;
+      min-height: 34px;
     }
     .filter-score-card .input-group > .form-control,
     .filter-score-card .input-group > .input-group-text {
-      min-height: 42px;
+      min-height: 34px;
     }
     .filter-score-control-row {
       display: flex;
@@ -1559,7 +1569,7 @@
     }
     .filter-score-control-row .form-control {
       width: 100%;
-      min-height: 42px;
+      min-height: 34px;
     }
     .filter-score-card .form-range {
       margin: 0;

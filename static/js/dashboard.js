@@ -424,8 +424,12 @@ function _rpTriggerLabel(t) {
   return String(t || '').split(' + ').map(x => map[x] || x).join(' + ');
 }
 
-function renderProgress(p) {
+let _rpHasRendered = false;
+
+function renderProgress(p, opts = {}) {
   if (!p || !p.status) return;
+  const instant = !!(opts && opts.instant) || !_rpHasRendered;
+  _rpHasRendered = true;
   const status = p.status;
   const phase = p.phase || 'checking';
   const mode = p.mode || '';
@@ -606,17 +610,27 @@ function renderProgress(p) {
     label = withErrors ? 'Done — with errors' : 'Done';
   }
   const bar = document.getElementById('rp-bar');
-  if (bar.dataset.stage !== stageKey) {
-    // New step: snap to empty instantly — animating the width backward would
-    // read as the run losing progress.
+  const shownPct = Math.max(0, Math.min(100, Math.round(pct)));
+  if (instant) {
+    // First paint / SSR hydration: land at the final width with no transition
+    // so arriving on the Dashboard never sweeps the bar 0 -> 100% (B8).
     bar.dataset.stage = stageKey;
     bar.style.transition = 'none';
-    bar.style.width = '0%';
+    bar.style.width = shownPct + '%';
     void bar.offsetWidth;
     bar.style.transition = '';
+  } else {
+    if (bar.dataset.stage !== stageKey) {
+      // New step: snap to empty instantly — animating the width backward would
+      // read as the run losing progress.
+      bar.dataset.stage = stageKey;
+      bar.style.transition = 'none';
+      bar.style.width = '0%';
+      void bar.offsetWidth;
+      bar.style.transition = '';
+    }
+    bar.style.width = shownPct + '%';
   }
-  const shownPct = Math.max(0, Math.min(100, Math.round(pct)));
-  bar.style.width = shownPct + '%';
   bar.classList.toggle('is-running', active && !terminal);
   bar.classList.toggle('is-done', terminal && success);
   // Keep the progressbar role's value in sync for screen readers.
@@ -811,6 +825,9 @@ function _fetchJson(url, options = {}, timeoutMs = 8000) {
 function _renderLastRunValue(el, text) {
   const s = String(text ?? '');
   const i = s.indexOf(':');
+  // Skip redundant DOM churn when SSR already rendered the exact formatted time
+  // and its blinking-colon wrapper (B8).
+  if (el.textContent === s && el.querySelectorAll('.last-run-colon').length === (i >= 0 ? 1 : 0)) return;
   el.replaceChildren();
   if (i < 0) { el.textContent = s; return; }
   const colon = document.createElement('span');
@@ -1872,10 +1889,16 @@ async function stopRun() {
 
 _formatInitialTimestamps();
 _initDashboardTooltips();
-// Draw the storage bar's library segment and threshold markers from the
-// server-rendered values so they show before the first status poll lands.
+// Draw the storage bar and run progress panel from the server-rendered values
+// so they show immediately with no repaint or 0 -> 100% bar sweep (B8).
 _positionStorageBar(_bootDisk, _bootLibraryGb);
-refreshProgress();
+if (_bootProgress && _bootProgress.status) {
+  _progressKnown = true;
+  renderProgress(_bootProgress, { instant: true });
+  if (_active) refreshProgress();
+} else {
+  refreshProgress();
+}
 document.getElementById('log-window-header')?.addEventListener('pointerdown', _logDragStart);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !document.getElementById('log-window')?.hidden) closeLogWindow();

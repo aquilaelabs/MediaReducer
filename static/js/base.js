@@ -127,6 +127,12 @@ function prSetTheme(theme, opts) {
     root.setAttribute('data-theme', t);
     root.setAttribute('data-bs-theme', t);
     void root.offsetWidth;
+    const pageBg = getComputedStyle(root).getPropertyValue('--page-bg').trim();
+    if (pageBg) {
+      document.querySelectorAll('meta[name="theme-color"]').forEach((m) => {
+        m.setAttribute('content', pageBg);
+      });
+    }
   };
   // Two frames: the first is the one the new palette paints in, so the class
   // can only come off after it. requestAnimationFrame may not run in a

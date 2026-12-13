@@ -178,10 +178,10 @@ check('the flip moves no layout', JSON.stringify(gBefore) === JSON.stringify(gAf
 
 // Negative control: the legacy path must STILL seam, or the probe above proves
 // nothing about the fix. Wait until the prior prToggleTheme()'s view transition
-// has finished removing `theme-switching` (on a loaded node that can take >700ms,
+// has finished removing `pr-theme-swap` (on a loaded node that can take >700ms,
 // leaving transitions suppressed and causing a false seamed===0 flake — B6).
 await p.waitForFunction(
-  () => !document.documentElement.classList.contains('theme-switching'),
+  () => !document.documentElement.classList.contains('pr-theme-swap'),
   { timeout: 5000 }
 );
 const legacy = await flip(true);

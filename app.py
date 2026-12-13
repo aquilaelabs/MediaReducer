@@ -9868,9 +9868,25 @@ def last_run_epoch() -> float | None:
             return None
     return None
 
+def _format_epoch_for_last_run(epoch_seconds: float | int | None, fmt: str | None = None) -> str | None:
+    """Format an epoch timestamp to match browser prFormatEpoch(ts, false) so the
+    Dashboard Last Run card does not jump format on initial load (B8)."""
+    if epoch_seconds is None:
+        return None
+    dt = datetime.fromtimestamp(float(epoch_seconds))
+    fmt = _validate_display_time_format(fmt or _request_time_format())
+    if fmt == "24h":
+        return dt.strftime("%m/%d/%Y, %H:%M")
+    try:
+        return dt.strftime("%m/%d/%Y, %-I:%M %p")
+    except ValueError:
+        s = dt.strftime("%m/%d/%Y, %I:%M %p")
+        return s.replace(", 0", ", ", 1)
+
+
 def last_run_time() -> str | None:
     ts = last_run_epoch()
-    return _format_epoch_for_display(ts) if ts is not None else None
+    return _format_epoch_for_last_run(ts) if ts is not None else None
 
 _deleted_log_memo: tuple | None = None
 
@@ -10669,6 +10685,263 @@ def favicon():
                                mimetype="image/x-icon", max_age=86400)
 
 
+def _format_reclaimed_bytes_js(byte_count: int | float | None) -> str:
+    """Match dashboard.js _formatReclaimedBytes() (decimal GB/MB/TB) for SSR parity."""
+    try:
+        safe = max(0, int(byte_count or 0))
+    except (TypeError, ValueError):
+        safe = 0
+    gb = safe / 1_000_000_000
+    if gb >= 1000:
+        return f"{gb / 1000:.1f} TB"
+    if gb >= 1:
+        return f"{gb:.1f} GB"
+    mb = safe / 1_000_000
+    if mb >= 1:
+        return f"{mb:.1f} MB"
+    return "0.0 GB"
+
+
+_RP_STEP_INDEX = {
+    "checking": 0, "library": 1, "scanning": 2,
+    "simulating": 3, "deleting": 3, "done": 4,
+}
+_RP_SKIPPED_BY_MODE = {"debug_cleanup": [1, 2], "debug_info": [1, 2]}
+_RP_TRIGGER_MAP = {
+    "scheduled daily": "Scheduled daily",
+    "REDLINE": "Redline",
+    "LIBRARY CAP": "Library Size Cap",
+}
+
+
+def _build_initial_progress_view(p: dict | None, cleanup_state: dict) -> dict:
+    """Server-side mirror of dashboard.js renderProgress() so the Dashboard run
+    panel renders its real last-run state on first paint with no Idle/0 flash (B8)."""
+    if cleanup_state.get("space_satisfied"):
+        idle_msg = "No runs yet — space limits are satisfied."
+    elif cleanup_state.get("simulate_disabled"):
+        idle_msg = "No runs yet — finish setup in Configuration, then start with Simulate."
+    else:
+        idle_msg = "No runs yet — start with Simulate to preview a cleanup."
+
+    base_steps = [
+        ("checking", "Log stage: CHECKING — connections, paths, disk and thresholds.", "Checking"),
+        ("library", "Log stage: READING LIBRARY — each server's catalog, then matching every entry to its file (the slow part).", "Reading library"),
+        ("scanning", "Log stages: SCORING and ELIGIBLE CANDIDATES — metadata, retention scores and the deletion order.", "Scoring"),
+        ("cleanup", "Log stage: SIMULATION or DELETIONS", "Cleanup"),
+        ("done", "Log stage: the run SUMMARY", "Done"),
+    ]
+
+    if not isinstance(p, dict) or not p.get("status"):
+        return {
+            "pill_label": "Idle",
+            "pill_tone": "is-neutral",
+            "trigger_text": "",
+            "msg": idle_msg,
+            "steps": [
+                {"step": s, "title": t, "label": lbl, "classes": "", "dot": str(i + 1), "is_cleanup": i == 3}
+                for i, (s, t, lbl) in enumerate(base_steps)
+            ],
+            "bar_label": "Ready",
+            "bar_pct": "",
+            "pct": 0,
+            "bar_classes": "",
+            "stage_key": "",
+            "current": "",
+            "scanned_text": "0",
+            "eligible_text": "0",
+            "deleted_label": "Deleted",
+            "deleted_text": "0",
+            "freed_label": "Freed",
+            "freed_text": "0 GB",
+            "issues": [],
+        }
+
+    status = str(p.get("status") or "")
+    phase = str(p.get("phase") or "checking")
+    mode = str(p.get("mode") or "")
+    active = status in ("starting", "running")
+    success = status == "done"
+    with_errors = success and bool(p.get("completed_with_errors"))
+    stopped = status == "stopped"
+    failed = status == "error"
+    interrupted = (not active) and (not success)
+    is_sim = mode == "debug_sim"
+    is_info = mode == "debug_info"
+    is_debug_cleanup = mode == "debug_cleanup"
+    terminal = not active
+
+    if active:
+        if is_debug_cleanup:
+            pill_label, pill_tone = "Debugging", "is-warning"
+        elif not is_sim and not is_info:
+            pill_label, pill_tone = "Cleaning", "is-danger"
+        else:
+            pill_label, pill_tone = "Running", "is-accent"
+    elif failed:
+        pill_label, pill_tone = "Failed", "is-danger"
+    elif with_errors:
+        pill_label, pill_tone = "Done · errors", "is-warning"
+    elif stopped:
+        pill_label, pill_tone = "Stopped", "is-danger"
+    else:
+        pill_label, pill_tone = "Done", "is-done"
+
+    trigger_raw = str(p.get("trigger") or "")
+    trigger_text = ""
+    if active and trigger_raw:
+        trigger_text = "· " + " + ".join(_RP_TRIGGER_MAP.get(x, x) for x in trigger_raw.split(" + "))
+
+    lead = str(p.get("message") or "").strip().split("\n")[0].strip()
+    msg = "" if failed else lead
+
+    cleanup_label = "Summary" if is_info else ("Debugging" if is_debug_cleanup else ("Simulating" if is_sim else "Deleting"))
+    active_idx = _RP_STEP_INDEX.get(phase, 0)
+    skipped_raw = _RP_SKIPPED_BY_MODE.get(mode)
+    if skipped_raw is None:
+        skipped_raw = p.get("skipped_stages") if isinstance(p.get("skipped_stages"), list) else []
+    skipped = set(skipped_raw)
+
+    steps = []
+    for i, (s, title, lbl) in enumerate(base_steps):
+        cls = []
+        dot = str(i + 1)
+        if i in skipped:
+            cls.append("is-skipped")
+            if active_idx > i:
+                cls.append("is-bridged")
+            dot = "–"
+        elif interrupted:
+            if i < active_idx:
+                cls.append("is-done")
+                dot = "✓"
+            elif i == active_idx:
+                cls.append("is-failed")
+                dot = "×"
+        elif terminal:
+            if success:
+                if i > 0:
+                    cls.append("is-warn-line" if (with_errors and i == 4) else "is-success-line")
+                if i == 4:
+                    cls.append("is-warn-end" if with_errors else "is-success-end")
+            if i <= active_idx or i == 4:
+                cls.append("is-done")
+                dot = "✓"
+        elif i < active_idx:
+            cls.append("is-done")
+            dot = "✓"
+        elif i == active_idx:
+            cls.append("is-active")
+        steps.append({
+            "step": s,
+            "title": title,
+            "label": cleanup_label if i == 3 else lbl,
+            "classes": " ".join(cls),
+            "dot": dot,
+            "is_cleanup": i == 3,
+        })
+
+    total_n = int(p.get("total") or 0)
+    scanned_n = int(p.get("scanned") or 0)
+    target_b = int(p.get("target_bytes") or 0)
+    freed_b = int(p.get("bytes_freed") or 0)
+    has_denom = (phase == "scanning" and total_n > 0) or (phase in ("deleting", "simulating") and target_b > 0)
+    stage_key = f"{phase}:{'n' if has_denom else 'c'}" if active else status
+
+    pct = 0.0
+    bar_label = ""
+    bar_pct = ""
+    if active:
+        if phase == "scanning":
+            bar_label = "Scoring movies"
+            bar_pct = f"{scanned_n:,} / {total_n:,}" if total_n else ""
+            pct = 92.0 if (total_n and scanned_n >= total_n) else ((scanned_n / total_n) * 92.0 if total_n else 0.0)
+        elif phase in ("deleting", "simulating"):
+            bar_label = "Freeing space (dry run)" if is_debug_cleanup else ("Simulating cleanup" if is_sim else "Freeing space")
+            bar_pct = (f"{_format_reclaimed_bytes_js(freed_b)} / {_format_reclaimed_bytes_js(target_b)}"
+                       if target_b else _format_reclaimed_bytes_js(freed_b))
+            pct = 92.0 if (target_b and freed_b >= target_b) else (min(1.0, freed_b / target_b) * 92.0 if target_b else 0.0)
+        elif phase == "checking":
+            bar_label = "Checking connections"
+        elif phase == "library":
+            rtot = int(p.get("resolve_total") or 0)
+            rdone = int(p.get("resolved") or 0)
+            bar_label = "Reading library"
+            bar_pct = f"{rdone:,} / {rtot:,}" if rtot else ""
+            pct = 50.0 + (rdone / rtot) * 42.0 if rtot else 0.0
+        else:
+            bar_label = "Working"
+    elif interrupted:
+        pct = 0.0
+        bar_label = "Run failed" if failed else "Run stopped"
+    else:
+        pct = 100.0
+        bar_label = "Done — with errors" if with_errors else "Done"
+
+    shown_pct = max(0, min(100, round(pct)))
+    bar_cls = []
+    if active and not terminal:
+        bar_cls.append("is-running")
+    if terminal and success:
+        bar_cls.append("is-done")
+
+    current = ""
+    if active:
+        if phase in ("deleting", "simulating") and p.get("current_title"):
+            current = ("Would remove: " if is_sim else "Removing: ") + str(p.get("current_title"))
+        elif phase == "scanning":
+            current = "Checking ratings, watch history and protection"
+        elif phase == "library":
+            current = ("Measuring library size on disk…" if is_info
+                       else ("Matching each title to its file…" if int(p.get("resolve_total") or 0)
+                             else "Measuring the library and fetching the movie list…"))
+        elif phase == "checking":
+            current = "Checking connections, paths, disk and thresholds"
+
+    issues = []
+    if failed:
+        stage_name = str(p.get("stage") or "")
+        issues.append({
+            "cls": "rp-issue-fatal",
+            "mark": "×",
+            "line": lead or "The run stopped before it finished.",
+            "note": f"Failed during {stage_name} — this stage name appears in the log." if stage_name else "",
+        })
+    for issue in (p.get("issues") if isinstance(p.get("issues"), list) else []):
+        if not isinstance(issue, dict):
+            continue
+        sev = issue.get("severity")
+        issues.append({
+            "cls": "rp-issue-error" if sev == "error" else "rp-issue-warning",
+            "mark": "!",
+            "line": str(issue.get("line") or issue.get("label") or ""),
+            "note": str(issue.get("note") or ""),
+        })
+
+    deleted_total = int(p.get("deleted") or 0) + int(p.get("seasons_deleted") or 0)
+    freed_total = int(p.get("bytes_freed") or 0) + int(p.get("seasons_bytes_freed") or 0)
+    return {
+        "pill_label": pill_label,
+        "pill_tone": pill_tone,
+        "trigger_text": trigger_text,
+        "msg": msg,
+        "steps": steps,
+        "bar_label": bar_label,
+        "bar_pct": bar_pct,
+        "pct": shown_pct,
+        "bar_classes": " ".join(bar_cls),
+        "stage_key": stage_key,
+        "current": current,
+        "scanned_text": "—" if 2 in skipped else f"{scanned_n:,}",
+        "eligible_text": f"{int(p.get('eligible') or 0):,}",
+        "deleted_label": "Would delete" if (is_sim or is_debug_cleanup) else "Deleted",
+        "deleted_text": f"{deleted_total:,}",
+        "freed_label": "Would free" if (is_sim or is_debug_cleanup) else "Freed",
+        "freed_text": _format_reclaimed_bytes_js(freed_total),
+        "issues": issues,
+    }
+
+
 @app.route("/")
 def dashboard():
     cfg  = load_config()
@@ -10677,6 +10950,8 @@ def dashboard():
     cleanup_state = _cleanup_button_state(cfg, disk)
     deleted = deleted_stats()
     stats = library_stats()
+    initial_progress = _read_progress_state()
+    rp = _build_initial_progress_view(initial_progress, cleanup_state)
     return render_template("dashboard.html",
                            run_mode=cfg.get("RUN_MODE", "paused"),
                            autopause_reason=(str(cfg.get("_RUN_MODE_AUTOPAUSE_REASON") or "")
@@ -10717,6 +10992,8 @@ def dashboard():
                            delete_forecast=pending_delete_forecast(cfg),
                            delete_delay_days=_delete_delay_days(cfg),
                            daily_run_time=_daily_run_time(cfg),
+                           initial_progress=initial_progress,
+                           rp=rp,
                            library_root=FILESYSTEM_CHECK_PATH)
 
 @app.route("/config")
@@ -12906,11 +13183,9 @@ _progress_file_memo_lock = threading.Lock()
 _progress_file_memo = {"key": None, "data": {}}
 
 
-@app.route("/api/run/progress")
-def api_run_progress():
-    """Structured run progress for the dashboard panel (see engine.emit_progress).
-    Parsed once per file version ((path, mtime, size) memo): during a run every
-    write changes the key, and on an idle server the polls all hit the memo."""
+def _read_progress_state() -> dict:
+    """Read structured run progress (memoized by (path, mtime, size)), applying
+    the crash fallback if the process is no longer active."""
     p = progress_path()
     data = {}
     try:
@@ -12942,6 +13217,15 @@ def api_run_progress():
         # prints the message as the failure itself — in red, behind a ×. Keeping
         # it would name whatever the run was doing as the thing that went wrong.
         data["message"] = RUN_ENDED_UNEXPECTEDLY
+    return data
+
+
+@app.route("/api/run/progress")
+def api_run_progress():
+    """Structured run progress for the dashboard panel (see engine.emit_progress).
+    Parsed once per file version ((path, mtime, size) memo): during a run every
+    write changes the key, and on an idle server the polls all hit the memo."""
+    data = _read_progress_state()
     resp = jsonify(data)
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return resp

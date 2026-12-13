@@ -6,7 +6,7 @@
   .config-card {
     background: var(--surface-2);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 12px;
   }
   .config-card-danger {
     background: var(--bg-danger);
@@ -447,7 +447,7 @@
   #library-browser-current {
     font-size: var(--fs-sm);
     color: var(--text-muted);
-    font-family: monospace;
+    font-family: var(--font-mono);
   }
   #library-browser-list {
     --bs-list-group-bg: var(--surface-2);
@@ -493,6 +493,6 @@
     }
     #notify-test-result { min-height: 1.4em; margin-top: .35rem; }
     #notify-test-result.ok { color: var(--text-success); }
-    #notify-test-result.err { color: var(--text-danger, #b3696e); }
+    #notify-test-result.err { color: var(--text-danger); }
     /* Inside the rate-limit window: nothing is wrong, so don't say it in red. */
     #notify-test-result.wait { color: var(--text-secondary); }
