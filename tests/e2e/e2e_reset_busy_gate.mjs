@@ -30,15 +30,14 @@ const check = (name, cond, extra = '') => {
   ok = ok && cond;
 };
 
-await p.goto(BASE + '/config', { waitUntil: 'domcontentloaded', timeout: 45000 });
+await p.goto(BASE + '/config', { waitUntil: 'load', timeout: 45000 });
 await p.waitForFunction(() => typeof window.prOnStatusPoll === 'function', { timeout: 20000 });
 await p.waitForSelector('#btn-reset-all', { state: 'attached', timeout: 20000 });
 // A fresh install opens the welcome dialog over everything.
-for (let i = 0; i < 20; i++) {
-  if (!await p.evaluate(() => !!document.querySelector('.modal.show'))) break;
-  await p.keyboard.press('Escape');
-  await p.waitForTimeout(200);
-}
+await p.waitForTimeout(300);
+await p.evaluate(() => document.querySelectorAll('.modal.show')
+  .forEach(m => window.bootstrap && bootstrap.Modal.getInstance(m)?.hide()));
+await p.waitForFunction(() => !document.querySelector('.modal.show'), { timeout: 5000 });
 // It lives in a collapsed accordion section. Open that section directly rather
 // than driving the disclosure, which is not what this test is about.
 await p.evaluate(() => {
