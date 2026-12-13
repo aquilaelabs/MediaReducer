@@ -155,8 +155,8 @@ for c in root.findall("Config"):
 paths = {c.get("Target"): c for c in root.findall("Config") if c.get("Type") == "Path"}
 for target in ("/library", "/config"):
     check(f"{target} is offered", target in paths, sorted(paths))
-    check(f"...and is writable", paths[target].get("Mode") == "rw", paths[target].get("Mode"))
-    check(f"...and required", paths[target].get("Required") == "true")
+    check("...and is writable", paths[target].get("Mode") == "rw", paths[target].get("Mode"))
+    check("...and required", paths[target].get("Required") == "true")
 
 # Everything else is read-only. These exist so Auto Detect can read one key out
 # of each; write access to another app's appdata is not something to ask for.
@@ -164,7 +164,7 @@ for target, cfg in paths.items():
     if target not in ("/library", "/config"):
         check(f"the optional {target} mount is read-only", cfg.get("Mode") == "ro",
               cfg.get("Mode"))
-        check(f"...and optional", cfg.get("Required") == "false", cfg.get("Required"))
+        check("...and optional", cfg.get("Required") == "false", cfg.get("Required"))
 
 # ── What a stranger is told before installing ────────────────────────────────
 overview = text("Overview")

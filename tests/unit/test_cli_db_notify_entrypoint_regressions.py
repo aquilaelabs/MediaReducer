@@ -12,11 +12,9 @@ B85 (entrypoint.py _chown_tree lchown / fwalk).
 """
 import io
 import json
-import os
 import sys
 import tempfile
-import time
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 

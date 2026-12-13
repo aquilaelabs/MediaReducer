@@ -10,7 +10,6 @@ B61 (Simulate Redline pool-split condition),
 B86 (explorer.js htmlEsc and base.js IMDb URL scheme check),
 B87 (explorer.js preserves null votes for VOTE_CONF_UNKNOWN parity).
 """
-import os
 import sys
 import tempfile
 from pathlib import Path

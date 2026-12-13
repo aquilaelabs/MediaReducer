@@ -151,19 +151,7 @@ def _load_dotenv() -> None:
     """Load a .env file (next to engine.py, or MEDIAREDUCER_ENV_FILE) for a
     direct engine run; a real env var always wins. Normally the app launches
     the engine with its own env already loaded, so this is a no-op then."""
-    env_path = Path(_os.environ.get("MEDIAREDUCER_ENV_FILE") or (Path(__file__).parent / ".env"))
-    try:
-        text = env_path.read_text(encoding="utf-8")
-    except OSError:
-        return
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if key and key not in _os.environ:
-            _os.environ[key] = value.strip().strip('"').strip("'")
+    shared.load_dotenv(Path(__file__).parent)
 
 
 _load_dotenv()
@@ -528,59 +516,9 @@ def log_issue_block():
             log(f"    - ...and {extra} more (see the scan above)")
 
 
-def _find_appdata_file(base, *names):
-    """Locate one of `names` inside a mounted appdata directory, or None.
-
-    Docker images place config at the mapped folder's root, in a `config/`
-    subfolder, or a directory deeper depending on the Unraid template. Check the
-    common locations first, then do a shallow bounded search.
-    """
-    base = Path(base)
-
-    # Fast path for the expected layouts.
-    for d in (base, base / "config"):
-        for name in names:
-            p = d / name
-            try:
-                if p.exists():
-                    return p
-            except OSError:
-                pass
-
-    # Fallback for templates that mount a parent appdata directory.  Keep this
-    # intentionally shallow so we do not wander through large media/cache trees.
-    try:
-        if base.exists():
-            for root, dirs, files in _os.walk(base):
-                rel = Path(root).relative_to(base)
-                depth = len(rel.parts)
-                if depth >= 4:
-                    dirs[:] = []
-                    continue
-                for name in names:
-                    if name in files:
-                        return Path(root) / name
-    except OSError:
-        pass
-
-    return None
-
-
-def _norm_service_path(value):
-    """Normalize a Plex/Radarr path for cross-container prefix comparisons."""
-    raw = str(value or "").strip().replace("\\", "/")
-    if not raw:
-        return ""
-    raw = re.sub(r"/+", "/", raw)
-    if len(raw) > 1:
-        raw = raw.rstrip("/")
-    return raw.lower()
-
-
-def _path_under_or_same(path, root):
-    p = _norm_service_path(path)
-    r = _norm_service_path(root)
-    return bool(p and r and (p == r or p.startswith(r.rstrip("/") + "/")))
+_find_appdata_file = shared.find_appdata_file
+_norm_service_path = shared.norm_service_path
+_path_under_or_same = shared.path_under_or_same
 
 
 def _radarr_json(path, timeout=20):
@@ -1519,13 +1457,7 @@ def parse_int(value, default=0):
         return default
 
 
-def _as_list(value):
-    """Normalize API fields that may be a single dict, a list, or blank."""
-    if isinstance(value, list):
-        return value
-    if isinstance(value, dict):
-        return [value]
-    return []
+_as_list = shared.as_list
 
 
 def _protected_name_set(names):
@@ -1995,40 +1927,9 @@ _MANUAL_RUN      = _os.environ.get("MEDIAREDUCER_MANUAL", "") == "1"
 
 
 def _normalize_library_path(value):
-    """
-    Normalize one Movie-Library-Paths entry to an absolute path strictly under
-    the library root. Accepts bare names ("Movies"), root-relative,
-    already-absolute, and root selectors ("/" or the root). Returns None for
-    blanks or any '..' traversal that escapes the library root.
-    """
-    root = posixpath.normpath(str(LIBRARY_ROOT).replace("\\", "/"))
-    root_name = root.rsplit("/", 1)[-1] or "library"
-    raw = str(value or "").strip().replace("\\", "/")
-    if not raw:
-        return None
-    if raw in ("/", root, root_name):
-        return root
-    if raw.startswith(root + "/"):
-        candidate = posixpath.normpath(raw)
-    elif raw.startswith(root_name + "/"):
-        candidate = posixpath.normpath(f"{root}/{raw[len(root_name) + 1:]}")
-    elif raw.startswith("/"):
-        # Unknown absolute path outside the library root: normalize first so
-        # trailing '..' cannot smuggle a traversal, then keep only the leaf.
-        norm_foreign = posixpath.normpath(raw)
-        if norm_foreign in ("/", ".", ".."):
-            return None
-        leaf = norm_foreign.rsplit("/", 1)[-1]
-        if not leaf or leaf in (".", ".."):
-            return None
-        candidate = posixpath.normpath(f"{root}/{leaf}")
-    else:
-        candidate = posixpath.normpath(f"{root}/{raw.lstrip('/')}")
-    if candidate == root:
-        return root
-    if not candidate.startswith(root + "/"):
-        return None
-    return candidate
+    """Normalize one Movie-Library-Paths entry to an absolute path strictly
+    under the library root, or None for blanks / escaping '..' traversals."""
+    return shared.normalize_library_path(value, LIBRARY_ROOT)
 
 
 def _monitor_dirs_from_config(cfg):
@@ -4143,9 +4044,7 @@ def _make_protection_check(plex_paths, plex_keys, plex_tmdb,
         if tmdb and tmdb in tmdb_ids:
             return True
         imdb = _norm_id(entry.get("imdb_id") or snap.get("imdb_id"))
-        if imdb and imdb in imdb_ids:
-            return True
-        return False
+        return bool(imdb and imdb in imdb_ids)
     return protected
 
 
@@ -5988,7 +5887,7 @@ def score_and_rank_candidates(candidates):
         if movie_key in ("", "imdb:"):
             continue
         dup_groups.setdefault(movie_key, []).append(i)
-    for movie_key, all_slots in dup_groups.items():
+    for all_slots in dup_groups.values():
         if len(all_slots) < 2:
             continue
         # Slots are in score order; copies join the reorder only while they
@@ -7523,9 +7422,8 @@ def _space_threshold_errors(usage_info=None, *, enforce_headroom_safety=True):
             errors.append(f"REDLINE_GB ({REDLINE_GB}) must be lower than HEADROOM_GB ({HEADROOM_GB}) — "
                           "or untick Headroom.")
 
-    if MAX_LIBRARY_GB is not None:
-        if not _is_number(MAX_LIBRARY_GB) or MAX_LIBRARY_GB <= 0:
-            errors.append("MAX_LIBRARY_GB must be greater than zero, or None to disable it.")
+    if MAX_LIBRARY_GB is not None and (not _is_number(MAX_LIBRARY_GB) or MAX_LIBRARY_GB <= 0):
+        errors.append("MAX_LIBRARY_GB must be greater than zero, or None to disable it.")
 
     # Every threshold may be off at once; a valid, saveable idle state. The
     # app keeps Monitor Only and Automatic Cleanup unavailable until a trigger

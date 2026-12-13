@@ -608,10 +608,9 @@ def cmd_stop(args, base):
 
 
 def cmd_run(args, base, mode, label):
-    if mode == "headroom" and not args.yes:
-        if not _confirm("Run a real Cleanup now? This DELETES files to your thresholds "
-                        "(no recycle bin)."):
-            return 1
+    if mode == "headroom" and not args.yes and not _confirm(
+            "Run a real Cleanup now? This DELETES files to your thresholds (no recycle bin)."):
+        return 1
     code, d = api("POST", "/api/run", base, body={"mode": mode}, timeout=args.timeout)
     if not isinstance(d, dict) or not d.get("ok", False):
         msg = d.get("message") or d.get("error") if isinstance(d, dict) else str(d)

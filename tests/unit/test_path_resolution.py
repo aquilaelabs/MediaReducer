@@ -156,7 +156,7 @@ def _fake_abort(msg, **kw):
 E._abort_api_failure = _fake_abort
 
 def _samples_with(mismatches):
-    good = [(f"/data/Movies/Heat (1995)/Heat (1995).mkv", 5000)]
+    good = [("/data/Movies/Heat (1995)/Heat (1995).mkv", 5000)]
     bad = [("/d/Movies/Solo Film (2020)/Solo Film (2020).mkv", 1),
            ("/d/Other/Extra Film (2019)/Extra Film (2019).mkv", 2),
            ("/d/Movies/Moved Film (2022)/Moved Film (2022).mkv", 3)]

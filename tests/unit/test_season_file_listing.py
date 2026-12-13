@@ -18,10 +18,7 @@ not tell us enough, and the season has to be skipped rather than guessed at;
 they are checked here one at a time, because "returns an error" is only useful
 if it is the RIGHT error — the caller shows it to whoever has to fix it.
 """
-import json
-import os
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]

@@ -11,7 +11,16 @@ no run may free or mark far past its own stated target, and no page or
 endpoint may 5xx afterwards. Each scenario also states what it
 EXPECTS to happen, so "did not crash" is not mistaken for "did the right thing".
 """
-import json, os, re, shutil, signal, subprocess, sys, time, urllib.request, urllib.error
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -235,10 +244,9 @@ def check_run(name, phase, cfg, spec, before, after, base):
         if abs(claimed - real) > 0.02e9:
             bad(name, phase, "the run misreported how much it freed",
                 f"said {claimed / 1e9:.2f} GB, actually {real / 1e9:.2f} GB")
-    if _dc and mv:
-        if int(_dc.group(1)) != len(mv):
-            bad(name, phase, "the run misreported how many files it deleted",
-                f"said {_dc.group(1)}, actually {len(mv)}")
+    if _dc and mv and int(_dc.group(1)) != len(mv):
+        bad(name, phase, "the run misreported how many files it deleted",
+            f"said {_dc.group(1)}, actually {len(mv)}")
 
     dl = base / "config" / "deleted.log"
     logged = dl.read_text(errors="replace") if dl.exists() else ""

@@ -4,8 +4,6 @@ currency, recent errors — and (2) never leak private values: no movie/
 collection names, no filesystem paths, no IP addresses. Free-form text (the
 marked queue, run-log error lines, the progress message) is the risky part,
 so this pins that those are de-identified."""
-import json
-import os
 import sys
 import tempfile
 import time
@@ -43,7 +41,6 @@ CFG = {
     # free-form auto-pause reason embedding a real path with a movie title,
     # the DETECTED service URLs the user never typed into a *_URL field, and
     # the notification servers, whose tokens were masked but hostnames not.
-    "RUN_MODE": "paused",
     "_RUN_MODE_AUTOPAUSE_REASON":
         "Media paths changed: sampled Plex paths match nothing — for example "
         "/library/Movies HD/Private Film (2019)/Private Film.mkv.",

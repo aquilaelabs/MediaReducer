@@ -19,10 +19,8 @@ wrong deletion:
      run's season side, showing a movie-only message that did not match what
      was actually sent — in the feature whose point is showing the message.
 """
-import json
 import sys
 import time
-import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]

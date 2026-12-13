@@ -20,8 +20,12 @@ Redline (movie-only by design).
 """
 import datetime as _dt
 import math as _math
+import os as _os
+import posixpath as _posixpath
+import re as _re
 import time as _time
 import urllib.parse as _urlparse
+from pathlib import Path as _Path
 
 
 # ── Numeric config domains ───────────────────────────────────────────────────
@@ -500,3 +504,114 @@ def read_bounded(resp, max_bytes: int = _MAX_HTTP_RESPONSE_BYTES) -> bytes:
     if len(data) > max_bytes:
         raise ValueError(f"HTTP response exceeded {max_bytes} byte safety limit")
     return data
+
+
+# ── Shared environment, API shape, and path helpers ──────────────────────────
+# Used identically by app.py and engine.py so path containment, appdata
+# discovery, and .env loading cannot drift between the web process and engine.
+
+
+def load_dotenv(default_dir) -> None:
+    """Load a .env file (next to the caller, or MEDIAREDUCER_ENV_FILE) for
+    bare-metal runs; a real env var always wins."""
+    env_path = _Path(_os.environ.get("MEDIAREDUCER_ENV_FILE") or (_Path(default_dir) / ".env"))
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key and key not in _os.environ:
+            _os.environ[key] = value.strip().strip('"').strip("'")
+
+
+def as_list(value) -> list:
+    """Normalize API fields that may be a single dict, a list, or blank."""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        return [value]
+    return []
+
+
+def normalize_library_path(value, root_path) -> str | None:
+    """Return a normalized path strictly under `root_path`, or None if blank or
+    if '..' segments escape the library root."""
+    root = _posixpath.normpath(str(root_path).replace("\\", "/"))
+    root_name = root.rsplit("/", 1)[-1] or "library"
+    raw = str(value or "").strip().replace("\\", "/")
+    if not raw:
+        return None
+    if raw in ("/", root, root_name):
+        return root
+    if raw.startswith(root + "/"):
+        candidate = _posixpath.normpath(raw)
+    elif raw.startswith(root_name + "/"):
+        candidate = _posixpath.normpath(f"{root}/{raw[len(root_name) + 1:]}")
+    elif raw.startswith("/"):
+        # Unknown absolute path outside the library root: normalize first so
+        # trailing '..' segments cannot smuggle a traversal, then keep only
+        # the leaf folder name under root.
+        norm_foreign = _posixpath.normpath(raw)
+        if norm_foreign in ("/", ".", ".."):
+            return None
+        leaf = norm_foreign.rsplit("/", 1)[-1]
+        if not leaf or leaf in (".", ".."):
+            return None
+        candidate = _posixpath.normpath(f"{root}/{leaf}")
+    else:
+        candidate = _posixpath.normpath(f"{root}/{raw.lstrip('/')}")
+    if candidate == root:
+        return root
+    if not candidate.startswith(root + "/"):
+        return None
+    return candidate
+
+
+def norm_service_path(value) -> str:
+    """Normalize a media-server or *arr path for cross-container prefix checks."""
+    raw = str(value or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    raw = _re.sub(r"/+", "/", raw)
+    return raw.rstrip("/").lower() if len(raw) > 1 else raw.lower()
+
+
+def path_under_or_same(path, root) -> bool:
+    p = norm_service_path(path)
+    r = norm_service_path(root)
+    return bool(p and r and (p == r or p.startswith(r.rstrip("/") + "/")))
+
+
+def find_appdata_file(base, *names: str) -> _Path | None:
+    """Locate one of `names` inside a mounted appdata directory, or None.
+
+    Checks the mount root and `config/` first, then performs a shallow bounded
+    walk (depth < 4) so Unraid parent mounts work without scanning media trees.
+    """
+    base = _Path(base)
+    for d in (base, base / "config"):
+        for name in names:
+            p = d / name
+            try:
+                if p.exists():
+                    return p
+            except OSError:
+                pass
+    try:
+        if base.exists():
+            for root, dirs, files in _os.walk(base):
+                rel = _Path(root).relative_to(base)
+                if len(rel.parts) >= 4:
+                    dirs[:] = []
+                    continue
+                for name in names:
+                    if name in files:
+                        return _Path(root) / name
+    except OSError:
+        pass
+    return None

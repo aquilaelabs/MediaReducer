@@ -13,7 +13,9 @@ Dates are given in DAYS AGO rather than absolute epochs: the grace period and
 staleness are measured against today, so "400 days ago" is the stable fact and
 a fixed timestamp would drift into and out of every filter as the year passes.
 """
-import json, shutil, time
+import json
+import shutil
+import time
 from pathlib import Path
 
 MB = 1024 * 1024

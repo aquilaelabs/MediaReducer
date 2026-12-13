@@ -93,7 +93,7 @@ for label, msg, names in CASES:
     off = notify.build_error_message(OFF, message=msg, names=names)[1].splitlines()[0]
     on = notify.build_error_message(ON, message=msg, names=names)[1].splitlines()[0]
     check(f"{label} is hidden with Movie names off", all(n not in off for n in names), off)
-    check(f"...and shown with it on", all(n in on for n in names), on)
+    check("...and shown with it on", all(n in on for n in names), on)
 check("the mount point survives redaction in the same sentence",
       "/library" in notify.build_error_message(OFF, message=CASES[0][1], names=[FILM])[1])
 

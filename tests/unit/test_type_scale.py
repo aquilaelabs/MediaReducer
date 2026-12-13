@@ -12,7 +12,9 @@ templates (for their inline styles) rather than a browser, so it runs in the
 fast tier and fails on the line that reintroduces the problem. The rendered side
 is covered by the pages' own e2e tests.
 """
-import re, sys, pathlib
+import re
+import sys
+import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TEMPLATES = sorted((ROOT / "templates").glob("*.html"))

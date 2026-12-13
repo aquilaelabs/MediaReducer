@@ -10,7 +10,8 @@ The one place the default is not simply "on" is Firefox mobile, where the
 backdrop blur costs enough to be worth pre-empting rather than leaving someone
 to find the setting after deciding the app is slow.
 """
-import sys, pathlib
+import sys
+import pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 import _tmpout                                    # noqa: E402
 _tmpout.config()

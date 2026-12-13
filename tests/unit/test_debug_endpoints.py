@@ -24,7 +24,6 @@ Hermetic: every upstream helper is stubbed, so nothing reaches a network.
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -244,7 +243,7 @@ for path, payload in ENDPOINTS:
     body = r.get_data(as_text=True)
     check(f"{path} survives a dead upstream", r.status_code in (200, 400),
           (r.status_code, body[:160]))
-    check(f"...and still leaks nothing while reporting the failure",
+    check("...and still leaks nothing while reporting the failure",
           not [k for k, v in SECRETS.items() if v in body],
           [k for k, v in SECRETS.items() if v in body])
 

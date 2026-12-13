@@ -25,9 +25,7 @@ Three things it has to get right, in order of what they cost:
     iteration that gives up leaves the lockout exactly where it was.
 """
 import json
-import os
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]

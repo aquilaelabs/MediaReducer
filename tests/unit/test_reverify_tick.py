@@ -3,7 +3,6 @@ the incremental re-verify for headroom/library-cap while breached, and skips it
 in redline-only mode — end to end against a real pending file + cache snapshot,
 with the fresh-watch fetch and protections stubbed. Proves the glue: mode gate,
 the snapshot↔plan path join, and that the un-mark/backfill is persisted."""
-import json
 import os
 import sys
 import tempfile

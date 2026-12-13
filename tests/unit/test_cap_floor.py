@@ -92,10 +92,10 @@ for label, kw in (("Simulate", {"sim": True}),
                   ("Debug Cleanup", {"debug_cleanup": True})):
     stop, logs, prog = refused(library_gb=100.0, cap=50.0, pct=15, **kw)
     check(f"{label} previews past the floor rather than refusing", stop is False)
-    check(f"...warning instead of aborting",
+    check("...warning instead of aborting",
           any(x.startswith("NOTE:") for x in logs)
           and not any(x.startswith("ABORT:") for x in logs), logs)
-    check(f"...and saying a real Cleanup would refuse",
+    check("...and saying a real Cleanup would refuse",
           any("would refuse to run" in x for x in logs), logs)
 
 # ── When it does not apply at all ────────────────────────────────────────────

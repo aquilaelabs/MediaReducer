@@ -81,19 +81,7 @@ def _load_dotenv() -> None:
     so MEDIAREDUCER_* vars live in one place. A real env var always wins, so Docker is
     unaffected. Must run before any root/config constant is read; the engine subprocess
     inherits the result via os.environ.copy()."""
-    env_path = Path(os.environ.get("MEDIAREDUCER_ENV_FILE") or (APP_DIR / ".env"))
-    try:
-        text = env_path.read_text(encoding="utf-8")
-    except OSError:
-        return
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if key and key not in os.environ:
-            os.environ[key] = value.strip().strip('"').strip("'")
+    shared.load_dotenv(APP_DIR)
 
 
 _load_dotenv()
@@ -649,35 +637,7 @@ def _coerce_bool(value, *, default: bool = False) -> bool:
 def _normalize_library_path(value: str | None) -> str | None:
     """Return a normalized path strictly under the library root, or None if
     blank or if '..' segments escape the library root."""
-    root = posixpath.normpath(str(FILESYSTEM_CHECK_PATH).replace("\\", "/"))
-    root_name = root.rsplit("/", 1)[-1] or "library"
-    raw = str(value or "").strip().replace("\\", "/")
-    if not raw:
-        return None
-    if raw in ("/", root, root_name):
-        return root
-    if raw.startswith(root + "/"):
-        candidate = posixpath.normpath(raw)
-    elif raw.startswith(root_name + "/"):
-        candidate = posixpath.normpath(f"{root}/{raw[len(root_name) + 1:]}")
-    elif raw.startswith("/"):
-        # Unknown absolute path outside the library root: normalize first so
-        # trailing '..' segments cannot smuggle a traversal, then keep only
-        # the leaf folder name under root.
-        norm_foreign = posixpath.normpath(raw)
-        if norm_foreign in ("/", ".", ".."):
-            return None
-        leaf = norm_foreign.rsplit("/", 1)[-1]
-        if not leaf or leaf in (".", ".."):
-            return None
-        candidate = posixpath.normpath(f"{root}/{leaf}")
-    else:
-        candidate = posixpath.normpath(f"{root}/{raw.lstrip('/')}")
-    if candidate == root:
-        return root
-    if not candidate.startswith(root + "/"):
-        return None
-    return candidate
+    return shared.normalize_library_path(value, FILESYSTEM_CHECK_PATH)
 
 
 def _normalize_library_paths(cfg: dict) -> dict:
@@ -1230,12 +1190,10 @@ def _connection_onboarding_needed(cfg: dict | None = None) -> bool:
     cfg = cfg or load_config()
     if cfg.get(CONNECTION_ONBOARDING_SEEN_KEY) or cfg.get(CONNECTION_EVER_CONFIGURED_KEY):
         return False
-    if _has_saved_connection_credentials(cfg):
-        return False
     # config.json exists from first boot, so the persisted marker is the reliable
     # signal. Once Config has been opened or any connection value ever saved, this
     # stays False even if those values are later deleted.
-    return True
+    return not _has_saved_connection_credentials(cfg)
 
 
 def _mark_connection_onboarding_seen(cfg: dict | None = None) -> dict:
@@ -3870,28 +3828,7 @@ def _space_threshold_state(cfg: dict | None = None, disk: dict | None = None,
 
 def _find_appdata_file(base: str | Path, *names: str) -> Path | None:
     """Locate a config marker under a mounted appdata directory."""
-    base = Path(base)
-    for d in (base, base / "config"):
-        for name in names:
-            p = d / name
-            try:
-                if p.exists():
-                    return p
-            except OSError:
-                pass
-    try:
-        if base.exists():
-            for root, dirs, files in os.walk(base):
-                rel = Path(root).relative_to(base)
-                if len(rel.parts) >= 4:
-                    dirs[:] = []
-                    continue
-                for name in names:
-                    if name in files:
-                        return Path(root) / name
-    except OSError:
-        pass
-    return None
+    return shared.find_appdata_file(base, *names)
 
 
 def _configured_connection_values(cfg: dict | None = None) -> dict:
@@ -4752,8 +4689,8 @@ def _plex_protected_series_titles(conn: dict, names) -> set:
                 if rk is not None and str(rk).strip():
                     out.add(f"plex:{str(rk).strip()}")
                     has_id = True
-                for g in _as_list(kid.get("Guid")):
-                    gid = str((g or {}).get("id") or "").strip().lower() if isinstance(g, dict) else ""
+                for guid_obj in _as_list(kid.get("Guid")):
+                    gid = str((guid_obj or {}).get("id") or "").strip().lower() if isinstance(guid_obj, dict) else ""
                     if gid.startswith("imdb://"):
                         imdb = gid[7:]
                         if imdb.startswith("tt"):
@@ -7135,12 +7072,7 @@ def _plex_items(container):
     return [items] if isinstance(items, dict) else (items or [])
 
 
-def _as_list(value):
-    if isinstance(value, list):
-        return value
-    if isinstance(value, dict):
-        return [value]
-    return []
+_as_list = shared.as_list
 
 
 def _plex_debug_movie(item: dict) -> dict:
@@ -7569,7 +7501,7 @@ def api_debug_tautulli_movies():
                     tmdb_id = guid.replace("tmdb://", "").strip()
                 elif guid.startswith("imdb://"):
                     imdb_id = guid.replace("imdb://", "").strip()
-        protected = bool(protected_names & set(c for c in colls if c))
+        protected = bool(protected_names & {c for c in colls if c})
         lines.append(f"    collections={colls or '(none)'} | protected={'YES' if protected else 'no'} "
                      f"(vs {sorted(protected_names) or '(none configured)'})")
         lines.append(f"    guids -> imdb={imdb_id or '(none)'} | tmdb={tmdb_id or '(none)'}")
@@ -8146,7 +8078,7 @@ def api_debug_cache():
     # Any top-level keys not covered above, so nothing in the store is hidden.
     _known = {"code_checksum", "last_cleanup_date", "library_snapshot", "pending",
               "dashboard_stats", "movies", "config_hash"}
-    other = sorted(k for k in cache.keys() if k not in _known)
+    other = sorted(k for k in cache if k not in _known)
     if other:
         lines.append("")
         lines.append("other keys: " + ", ".join(other))
@@ -9495,16 +9427,8 @@ def _health_for_config_save(cfg: dict) -> dict:
     return _refresh_connection_health_cache(cfg, probe=True)
 
 
-def _norm_service_path(value: str | None) -> str:
-    raw = str(value or "").strip().replace("\\", "/")
-    raw = re.sub(r"/+", "/", raw)
-    return raw.rstrip("/").lower() if len(raw) > 1 else raw.lower()
-
-
-def _path_under_or_same(path: str | None, root: str | None) -> bool:
-    p = _norm_service_path(path)
-    r = _norm_service_path(root)
-    return bool(p and r and (p == r or p.startswith(r.rstrip("/") + "/")))
+_norm_service_path = shared.norm_service_path
+_path_under_or_same = shared.path_under_or_same
 
 
 def _detect_radarr_plex_section(cfg: dict | None = None) -> dict:
@@ -10267,7 +10191,7 @@ def _pending_plan_current(cfg: dict, *, use_saved_file: bool = True) -> bool:
         pass
 
     def _norm(value):
-        if value is None or isinstance(value, bool) or isinstance(value, str):
+        if value is None or isinstance(value, (bool, str)):
             return value
         if isinstance(value, list):
             return sorted(str(x) for x in value)
@@ -10372,7 +10296,7 @@ def pending_deletion_entries(cfg: dict | None = None, *, with_lines: bool = True
     # The display format is one config value; resolve it once, not per entry.
     _fmt = _request_time_format() if with_lines else None
     out = []
-    for i, (path, e) in enumerate(raw.items(), start=1):
+    for path, e in raw.items():
         if not isinstance(e, dict):
             continue
         try:
@@ -10685,23 +10609,6 @@ def favicon():
                                mimetype="image/x-icon", max_age=86400)
 
 
-def _format_reclaimed_bytes_js(byte_count: int | float | None) -> str:
-    """Match dashboard.js _formatReclaimedBytes() (decimal GB/MB/TB) for SSR parity."""
-    try:
-        safe = max(0, int(byte_count or 0))
-    except (TypeError, ValueError):
-        safe = 0
-    gb = safe / 1_000_000_000
-    if gb >= 1000:
-        return f"{gb / 1000:.1f} TB"
-    if gb >= 1:
-        return f"{gb:.1f} GB"
-    mb = safe / 1_000_000
-    if mb >= 1:
-        return f"{mb:.1f} MB"
-    return "0.0 GB"
-
-
 _RP_STEP_INDEX = {
     "checking": 0, "library": 1, "scanning": 2,
     "simulating": 3, "deleting": 3, "done": 4,
@@ -10858,8 +10765,8 @@ def _build_initial_progress_view(p: dict | None, cleanup_state: dict) -> dict:
             pct = 92.0 if (total_n and scanned_n >= total_n) else ((scanned_n / total_n) * 92.0 if total_n else 0.0)
         elif phase in ("deleting", "simulating"):
             bar_label = "Freeing space (dry run)" if is_debug_cleanup else ("Simulating cleanup" if is_sim else "Freeing space")
-            bar_pct = (f"{_format_reclaimed_bytes_js(freed_b)} / {_format_reclaimed_bytes_js(target_b)}"
-                       if target_b else _format_reclaimed_bytes_js(freed_b))
+            bar_pct = (f"{_format_reclaimed_size(freed_b)} / {_format_reclaimed_size(target_b)}"
+                       if target_b else _format_reclaimed_size(freed_b))
             pct = 92.0 if (target_b and freed_b >= target_b) else (min(1.0, freed_b / target_b) * 92.0 if target_b else 0.0)
         elif phase == "checking":
             bar_label = "Checking connections"
@@ -10937,7 +10844,7 @@ def _build_initial_progress_view(p: dict | None, cleanup_state: dict) -> dict:
         "deleted_label": "Would delete" if (is_sim or is_debug_cleanup) else "Deleted",
         "deleted_text": f"{deleted_total:,}",
         "freed_label": "Would free" if (is_sim or is_debug_cleanup) else "Freed",
-        "freed_text": _format_reclaimed_bytes_js(freed_total),
+        "freed_text": _format_reclaimed_size(freed_total),
         "issues": issues,
     }
 
@@ -12382,7 +12289,7 @@ def api_save_config():
             if cutoff_f <= 0:
                 return jsonify({"ok": False, "error": "Maximum IMDb rating must be above 0 — disable it instead."}), 400
         cfg["MAX_IMDB_RATING"] = _clamp_max_imdb_rating(raw_cutoff)
-    
+
         cfg["PROTECT_JELLYFIN_FAVORITES"] = _coerce_bool(cfg.get("PROTECT_JELLYFIN_FAVORITES"))
         cfg["SKIP_UNPLAYED_MOVIES"] = _coerce_bool(cfg.get("SKIP_UNPLAYED_MOVIES"))
 
@@ -13255,7 +13162,7 @@ _LOG_SECTION_MAX_LINES = 30000
 
 def _log_section_indexes(lines: list) -> dict:
     """First matching line index for each section marker (or None)."""
-    idx = {k: None for k in _LOG_SECTION_RES}
+    idx = dict.fromkeys(_LOG_SECTION_RES)
     for i, line in enumerate(lines):
         for kind, rx in _LOG_SECTION_RES.items():
             if idx[kind] is None and rx.search(line):
@@ -13279,12 +13186,12 @@ def _log_sections_found(p: Path) -> dict:
         st = p.stat()
         key = (st.st_dev, st.st_ino)
     except OSError:
-        return {k: False for k in _LOG_SECTION_RES}
+        return dict.fromkeys(_LOG_SECTION_RES, False)
     with _log_scan_lock:
         s = _log_scan_state
         if s["key"] != key or st.st_size < s["pos"]:
             s.update({"key": key, "pos": 0,
-                      "found": {k: False for k in _LOG_SECTION_RES}, "partial": ""})
+                      "found": dict.fromkeys(_LOG_SECTION_RES, False), "partial": ""})
         if not all(s["found"].values()) and st.st_size > s["pos"]:
             with open(p, "rb") as f:
                 f.seek(s["pos"])

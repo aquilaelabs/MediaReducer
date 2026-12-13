@@ -5,10 +5,7 @@ B31 (non-ASCII TV series normalization), B32 (TV same-title distinct show isolat
 B33 (newly-watched user bump, Played=True with PlayCount=0, upkeep favorites),
 B34 (_reconcile_after_save preserving _reconcile_held across pure-key saves).
 """
-import json
-import os
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]

@@ -1,5 +1,6 @@
 """Mock Jellyfin serving a generated world (movies AND TV) from world.json."""
-import json, sys
+import json
+import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 

@@ -664,7 +664,6 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
 
 import time
 import engine as E  # this section drives write_plan_to_queue via the E alias
-import db
 tmp = Path(tempfile.mkdtemp())
 _tmpout.redirect_engine(E, tmp)
 E.DELETE_DELAY_DAYS = 3
