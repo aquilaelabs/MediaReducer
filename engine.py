@@ -112,6 +112,7 @@ import os as _os
 import posixpath
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import re
@@ -130,6 +131,7 @@ except ImportError:  # non-POSIX dev box; single-writer assumption holds there
 
 from scoring_constants import (SCORING, FINGERPRINT as SCORING_FINGERPRINT,
                                movie_retention_score, _vote_confidence)
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path, PurePosixPath
@@ -1525,11 +1527,36 @@ def _item_provider_ids(item):
     return {i for i in imdbs if i}, {t for t in tmdbs if t}
 
 
+_TAUTULLI_RETRY_DELAYS = (1.0, 2.0)
+
+
 def tautulli_api(cmd, **params):
     params.update({"apikey": TAUTULLI_API_KEY, "cmd": cmd})
     url = shared.require_http_url(f"{TAUTULLI_URL.rstrip('/')}/api/v2?{urllib.parse.urlencode(params)}")
-    with urllib.request.urlopen(url, timeout=60) as response:
-        raw = shared.read_bounded(response).decode("utf-8")
+    max_attempts = 1 + len(_TAUTULLI_RETRY_DELAYS)
+    for attempt in range(max_attempts):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                raw = shared.read_bounded(response).decode("utf-8")
+            break
+        except urllib.error.HTTPError as e:
+            # Retry only rate-limit / server-side transient statuses; 4xx client
+            # errors (e.g. 400 Bad Request, 401/403/404) are permanent.
+            if (e.code == 429 or 500 <= e.code < 600) and attempt < len(_TAUTULLI_RETRY_DELAYS):
+                delay = _TAUTULLI_RETRY_DELAYS[attempt]
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            raise
+        except (urllib.error.URLError, http.client.HTTPException,
+                TimeoutError, ConnectionResetError, ConnectionAbortedError,
+                BrokenPipeError):
+            if attempt < len(_TAUTULLI_RETRY_DELAYS):
+                delay = _TAUTULLI_RETRY_DELAYS[attempt]
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            raise
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
@@ -2608,6 +2635,29 @@ def is_safe_to_delete(path):
 _metadata_cache: dict = {}
 
 
+def _parse_tautulli_metadata(metadata: dict) -> dict:
+    """Extract protection flag and IMDb/TMDB IDs from a Tautulli get_metadata payload."""
+    # Protection: collections is a plain list of strings e.g. ["Protected"]
+    collections = metadata.get("collections") or []
+    protected = any(
+        (isinstance(e, str) and e in PROTECTED_COLLECTIONS) or
+        (isinstance(e, dict) and e.get("tag") in PROTECTED_COLLECTIONS)
+        for e in collections
+    )
+
+    # Extract IDs from guids list e.g. ["imdb://tt123", "tmdb://456"]
+    tmdb_id = None
+    imdb_id = None
+    for guid in (metadata.get("guids") or []):
+        if isinstance(guid, str):
+            if guid.startswith("tmdb://"):
+                tmdb_id = guid.replace("tmdb://", "").strip()
+            elif guid.startswith("imdb://"):
+                imdb_id = guid.replace("imdb://", "").strip()
+
+    return {"protected": protected, "tmdb_id": tmdb_id, "imdb_id": imdb_id, "v": 2}
+
+
 def fetch_movie_metadata(rating_key, title):
     """
     Fetch and cache Tautulli metadata for a movie.
@@ -2627,25 +2677,7 @@ def fetch_movie_metadata(rating_key, title):
             detail=f"title={title} | rating_key={rating_key} | error={e}",
         )
 
-    # Protection: collections is a plain list of strings e.g. ["Protected"]
-    collections = metadata.get("collections") or []
-    protected = any(
-        (isinstance(e, str) and e in PROTECTED_COLLECTIONS) or
-        (isinstance(e, dict) and e.get("tag") in PROTECTED_COLLECTIONS)
-        for e in collections
-    )
-
-    # Extract IDs from guids list e.g. ["imdb://tt123", "tmdb://456"]
-    tmdb_id = None
-    imdb_id = None
-    for guid in (metadata.get("guids") or []):
-        if isinstance(guid, str):
-            if guid.startswith("tmdb://"):
-                tmdb_id = guid.replace("tmdb://", "").strip()
-            elif guid.startswith("imdb://"):
-                imdb_id = guid.replace("imdb://", "").strip()
-
-    result = {"protected": protected, "tmdb_id": tmdb_id, "imdb_id": imdb_id, "v": 2}
+    result = _parse_tautulli_metadata(metadata)
     _metadata_cache[rating_key] = result
     return result
 
@@ -3263,7 +3295,11 @@ def extract_file_path(item, quiet=False):
                         return resolved
 
     rating_key = item.get("rating_key")
-    if not rating_key:
+    # Jellyfin-only rows carry a synthetic "jf:<id>" rating_key and cannot be
+    # queried in Tautulli (which expects a numeric Plex rating_key and rejects
+    # "jf:..." with HTTP 400). Likewise skip the Tautulli fallback when Plex is
+    # disabled.
+    if not rating_key or str(rating_key).startswith("jf:") or not USE_PLEX:
         return None
 
     try:
@@ -3274,6 +3310,13 @@ def extract_file_path(item, quiet=False):
             "was deleted. Check that Tautulli is running, then run again.",
             detail=f"title={item.get('title')} | rating_key={rating_key} | error={e}",
         )
+
+    # Reuse the get_metadata payload we already fetched so fetch_movie_metadata()
+    # does not issue a second Tautulli call for the same movie during SCORING.
+    if (isinstance(metadata, dict)
+            and rating_key not in _metadata_cache
+            and ("collections" in metadata or "guids" in metadata)):
+        _metadata_cache[rating_key] = _parse_tautulli_metadata(metadata)
 
     for key in possible_keys:
         value = metadata.get(key)
