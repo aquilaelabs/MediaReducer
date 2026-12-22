@@ -16,9 +16,12 @@ one movie in /movies and another in /movies-4k under the same folder and file
 name, the byte count is the ONLY thing separating them, and passing the wrong
 one deletes the wrong copy.
 """
+import io
+import json
 import os
 import sys
 import tempfile
+import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,6 +68,7 @@ def _api(cmd, **kw):
     return metadata_reply
 
 
+_real_tautulli_api = E.tautulli_api
 E.tautulli_api = _api
 
 logged = []
@@ -160,6 +164,49 @@ out = resolve({"rating_key": "84", "title": "Ghost"}, quiet=True)
 check("...unless the caller asked to be quiet (the pre-scan resolver)",
       out is None and not any("metadata_no_file_path" in m for m in logged), logged)
 
+# ── B95: Jellyfin-only rows and Plex-disabled configs never call Tautulli ───
+# A Jellyfin-only movie carries a synthetic "jf:<id>" rating_key. If its path
+# cannot be resolved under /library (e.g. a DVD folder or missing mount), it
+# must resolve to None and let the scan skip it — NOT query Tautulli with a
+# non-numeric rating_key, which returns HTTP 400 and aborts the whole scan.
+_orig_spy = E.resolve_under_library
+E.resolve_under_library = lambda path_str, expected_size=None: None
+out = resolve({"rating_key": "jf:abc123def456", "title": "JF Only", "file": "/data/DVD/VIDEO_TS"})
+check("B95: Jellyfin-only row with unresolvable path returns None without calling Tautulli",
+      out is None and not api_calls, (out, api_calls))
+
+E.USE_PLEX = False
+try:
+    out = resolve({"rating_key": "99", "title": "No Plex", "file": "/data/Missing/m.mkv"})
+    check("B95: USE_PLEX=False never falls back to Tautulli get_metadata",
+          out is None and not api_calls, (out, api_calls))
+finally:
+    E.USE_PLEX = True
+    E.resolve_under_library = _orig_spy
+
+# ── Reuse get_metadata payload in _metadata_cache ───────────────────────────
+# Cold scans that resolve paths via get_metadata already receive collections
+# and guids; caching them prevents a duplicate get_metadata call in SCORING.
+E._metadata_cache.pop("88", None)
+E.PROTECTED_COLLECTIONS = ["Protected"]
+metadata_reply = {
+    "file": "/data/G/g.mkv",
+    "collections": ["Protected"],
+    "guids": ["imdb://tt0133093", "tmdb://603"],
+}
+out = resolve({"rating_key": "88", "title": "Cached From Path"})
+check("get_metadata during path lookup populates _metadata_cache",
+      out is not None and "88" in E._metadata_cache
+      and E._metadata_cache["88"]["protected"] is True
+      and E._metadata_cache["88"]["imdb_id"] == "tt0133093"
+      and E._metadata_cache["88"]["tmdb_id"] == "603",
+      E._metadata_cache.get("88"))
+del api_calls[:]
+cached_meta = E.fetch_movie_metadata("88", "Cached From Path")
+check("...so fetch_movie_metadata hits cache without a second Tautulli call",
+      not api_calls and cached_meta["imdb_id"] == "tt0133093", (api_calls, cached_meta))
+E._metadata_cache.pop("88", None)
+
 # ── Tautulli falling over mid-ladder aborts the run ─────────────────────────
 # The alternative is a movie silently unresolvable, which reads downstream as
 # "not eligible" — a run that quietly deletes a different film instead.
@@ -191,6 +238,63 @@ check("...rather than returning None, which downstream reads as 'not eligible'",
 check("...naming the title and the rating_key for the log",
       aborted and "Interrupted" in (aborted[0][1] or "")
       and "85" in (aborted[0][1] or ""), aborted)
+
+# ── tautulli_api transient retry vs non-retryable 4xx ───────────────────────
+E.tautulli_api = _real_tautulli_api
+E.TAUTULLI_URL = "http://tautulli.test:8181"
+E.TAUTULLI_API_KEY = "test-key"
+_orig_delays = E._TAUTULLI_RETRY_DELAYS
+_orig_urlopen = E.urllib.request.urlopen
+E._TAUTULLI_RETRY_DELAYS = (0, 0)
+
+
+class _FakeResp:
+    def __init__(self, body: bytes):
+        self._buf = io.BytesIO(body)
+
+    def read(self, n=-1):
+        return self._buf.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+try:
+    attempts = []
+
+    def _flaky_503(url, timeout=60):
+        attempts.append(url)
+        if len(attempts) == 1:
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, io.BytesIO(b""))
+        if len(attempts) == 2:
+            raise TimeoutError("timed out")
+        return _FakeResp(json.dumps({"response": {"result": "success", "data": {"ok": 1}}}).encode())
+
+    E.urllib.request.urlopen = _flaky_503
+    data = E.tautulli_api("get_metadata", rating_key="42")
+    check("tautulli_api retries transient 503 and TimeoutError and succeeds",
+          data == {"ok": 1} and len(attempts) == 3, (data, len(attempts)))
+
+    attempts_400 = []
+
+    def _bad_400(url, timeout=60):
+        attempts_400.append(url)
+        raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b""))
+
+    E.urllib.request.urlopen = _bad_400
+    got_400 = False
+    try:
+        E.tautulli_api("get_metadata", rating_key="jf:bad")
+    except urllib.error.HTTPError as e:
+        got_400 = (e.code == 400)
+    check("tautulli_api does not retry permanent HTTP 400 Bad Request",
+          got_400 and len(attempts_400) == 1, (got_400, len(attempts_400)))
+finally:
+    E._TAUTULLI_RETRY_DELAYS = _orig_delays
+    E.urllib.request.urlopen = _orig_urlopen
 
 print("RESULT:", "PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)
