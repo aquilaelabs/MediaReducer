@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Prevent Jellyfin-only movies with unresolvable file paths from querying Tautulli with a Jellyfin rating_key (which returned HTTP 400 and aborted scans during SCORING); also reuse Tautulli metadata fetched during path resolution and retry transient Tautulli errors. (433f4af)
+
 ## 0.9.1: 2026-12-22
 
 ### Fixed
